@@ -1,0 +1,197 @@
+## Mixcr command
+ls ./*_1* |     parallel -j 2 --line-buffer     "mixcr analyze neb-human-rna-xcr-umi-nebnext \
+    {} \
+    {=s:_1:_2:=} \
+    results/{=s:.*/::;s:_1.fastq$::=}"
+
+
+~/c2b2/bcr_bulk_abseq.sh \
+		-J run_251216_snu \
+		-T ~/bcr_2024/wu_practice \
+		-Y 12 \
+		-A false \
+		-P false \
+		-B true  \
+		-C ~/wustl_docker/wu_presto/pipelines/preprocess-phix_JZ_2021-04-20.sh \
+		-D ~/wustl_docker/wu_presto/pipelines/presto-abseq_JZ_2021-04-19.sh \
+		-E ~/wustl_docker/wu_presto/scripts/fastq2fasta.py \
+		-F ~/wustl_docker/wu_presto/scripts/remove_inconsistent_c.py \
+		-H ~/wustl_docker/wu_presto/protocols/AbSeq/AbSeq_R1_Human_IG_Primers.fasta \
+		-I ~/wustl_docker/wu_presto/protocols/AbSeq/AbSeq_R2_TS.fasta \
+		-K ~/wustl_docker/wu_presto/protocols/AbSeq/AbSeq_Human_IG_InternalCRegion.fasta \
+		-L  ~/bcr_2024/wu_practice/ref_germline/imgt_human_ig_v.fasta \
+		-M illumina \
+		-N false
+
+
+
+ conda activate bcr_igblast
+
+
+~/c2b2/bcr_annotate.sh \
+		-A run_251216_snu \
+		-B bulk \
+		-C igblast \
+		-D ~/bcr_2024/wu_practice \
+		-E 12 \
+		-F true  \
+		-G true  \
+		-H true \
+		-I true \
+		-J ~/bcr_2024/wu_practice/igblast-1.22.0 \
+		-K ~/bcr_2024/wu_practice/igblast-1.22.0/bin/igblastn \
+		-L  ~/bcr_2024/wu_practice/ref_germline/imgt_select/IMGT_vquest_release202518-3/Homo_sapiens/IG/ \
+		-M human \
+		-N Ig \
+		-O imgt_no_dup_hs_IG_V_202518-3 \
+		-P imgt_no_dup_hs_IG_D_202518-3 \
+		-Q imgt_no_dup_hs_IG_J_202518-3 \
+		-r true \
+		-s ncbi_human_c_genes \
+		-R blast \
+		-T false \
+		-W airr \
+		-X ~/c2b2/bcr_qc_wrapper.R \
+		-Y ~/c2b2/bcr_qc.R \
+		-Z  true -1  false -2  false \
+		-3  v_call -4  d_call -5  j_call -6  c_call \
+		-7  sequence_alignment -8  germline_alignment \
+		-9  10  -a  cdr3 \
+		-b NA -c  false \
+		-d 4 -e  false \
+		-f  germline_alignment \
+		-g 'PRCONS, CREGION, germline_alignment, cdr3, productive' \
+		-i  cdr3 -j locus -k  NA -m sequence_id -n  NA -o  v_call \
+		-p productive -q  true
+					
+
+ipynb으로 R.data 만들기
+
+
+conda deactivate
+mkdir ~/bcr_2024/wu_practice/run_251216_snu/data/tigger 
+
+Rscript ~/c2b2/bcr_tigger_wrapper.R \
+		--pathRunTigger ~/c2b2/bcr_tigger.R \
+		--pathCSV ~/bcr_2024/wu_practice/run_251216_snu/aux/bcr_input_tigger_run_251216_snu_bulk.csv \
+		--pathIMGT ~/bcr_2024/wu_practice/ref_germline/imgt_select/IMGT_vquest_release202518-3/Homo_sapiens/IG/concat_no_dup_V.fasta \
+		--pathHelper ~/c2b2/bcr_sequence_processing.R \
+		--pathWork ~/bcr_2024/wu_practice/run_251216_snu/data/tigger/ \
+		--findUnmutated FALSE
+
+ipynb에서 작업
+
+mkdir ~/bcr_2024/wu_practice/run_251216_snu/data/partition 
+Rscript ~/c2b2/bcr_partition.R \
+	--calcBetween TRUE \
+	--calcWithin TRUE \
+	--colV v_call_genotyped \
+	--pathCSV ~/bcr_2024/wu_practice/run_251216_snu/aux/bcr_input_partition_run_251216_snu_bulk.csv \
+	--pathWork ~/bcr_2024/wu_practice/run_251216_snu/data/partition \
+	--colSubj subject_id
+
+
+mkdir ~/bcr_2024/wu_practice/run_251216_snu/data/dtn_calc/
+Rscript ~/c2b2/bcr_dtn_calc.R \
+	--calcBetween TRUE \
+	--calcWithin TRUE \
+	--colSubj subject_id \
+	--colV v_call_genotyped \
+	--pathCSV ~/bcr_2024/wu_practice/run_251216_snu/aux/bcr_input_partition_run_251216_snu_bulk.csv \
+	--pathWork ~/bcr_2024/wu_practice/run_251216_snu/data/dtn_calc/
+
+mkdir ~/bcr_2024/wu_practice/run_251216_snu/data/infer_clone/
+Rscript ~/c2b2/bcr_dtn_visualize.R \
+		--pathCSV ~/bcr_2024/wu_practice/run_251216_snu/aux/bcr_input_dtn_visual_run_251216_snu_bulk.csv \
+		--pathWork ~/bcr_2024/wu_practice/run_251216_snu/data/dtn_calc/ \
+	    --pathBtw ~/bcr_2024/wu_practice/run_251216_snu/data/dtn_calc/dtn_groupByHonly_btwSubj.RData \
+		--pathHelper ~/c2b2/bcr_plot_between_subject_distance.R \
+		--plotWithin TRUE \
+		--plotBetween TRUE \
+		--colSubj subject_id \
+		--manualThresh '0.15,0.15'
+
+mkdir ~/bcr_2024/wu_practice/run_251216_snu/data
+Rscript ~/c2b2/bcr_infer_clone_wrapper.R \
+	--pathCSV ~/bcr_2024/wu_practice/run_251216_snu/aux/bcr_input_infer_clone_run_251216_snu_bulk.csv \
+	--pathWork ~/bcr_2024/wu_practice/run_251216_snu/data/infer_clone/ \
+	--pathHelper ~/c2b2/bcr_infer_clone.R \
+	--pathAux ~/bcr_2024/wu_practice/run_251216_snu/aux/ \
+	--threshold '0.15,0.15' \
+	--parallel TRUE --nproc 4
+
+mkdir ~/bcr_2024/wu_practice/run_251216_snu/data/create_germline
+~/c2b2/bcr_createGermlines.sh \
+	-A ~/bcr_2024/wu_practice/run_251216_snu/aux/subj_info_createGermlines.csv \
+	-B ~/bcr_2024/wu_practice/run_251216_snu/data/create_germline  \
+	-C ~/bcr_2024/wu_practice/ref_germline/imgt_select/IMGT_vquest_release202518-3/Homo_sapiens/IG/concat_no_dup_V.fasta \
+    -D ~/bcr_2024/wu_practice/ref_germline/imgt_select/IMGT_vquest_release202518-3/Homo_sapiens/IG/concat_no_dup_D.fasta \
+    -E ~/bcr_2024/wu_practice/ref_germline/imgt_select/IMGT_vquest_release202518-3/Homo_sapiens/IG/concat_no_dup_J.fasta \
+    -G sequence_alignment \
+    -H v_call_genotyped \
+    -I d_call -J j_call \
+    -K clone_id -L airr -M false
+
+
+mkdir ~/bcr_2024/wu_practice/run_251216_snu/data/collapse_dup
+
+Rscript ~/c2b2/bcr_collapse_duplicates_wrapper.R \
+	--pathHelper ~/c2b2/bcr_collapse_duplicates.R \
+	--pathCSV ~/bcr_2024/wu_practice/run_251216_snu/aux/bcr_input_collapse_duplicate_run_251216_snu_bulk.csv \
+	--colID "sequence_id" \
+	--colNumFields "duplicate_count" \
+	--pathWork ~/bcr_2024/wu_practice/run_251216_snu/data/collapse_dup/ \
+	--colPreserve "seq_type" \
+	--valPreserveVec "mAb" \
+	--colDistinctVec "sample_id,prcons" \
+	--nproc 4
+
+mkdir ~/bcr_2024/wu_practice/run_251216_snu/data/mutation
+Rscript  ~/c2b2/bcr_mutation_wrapper.R \
+	--pathHelper  ~/c2b2/bcr_mutation_functions.R \
+	--saveAsTSV TRUE \
+	--colGerm germline_alignment \
+	--pathCSV ~/bcr_2024/wu_practice/run_251216_snu/aux/bcr_input_mutation_run_251216_snu_bulk.csv \
+	--pathWork ~/bcr_2024/wu_practice/run_251216_snu/data/mutation \
+	--useFull FALSE \
+	--segmentLimits '19,312' \
+	--nproc 4
+
+## mab 분석
+
+
+~/c2b2/bcr_annotate.sh \
+		-A run_251216_snu \
+		-B mab \
+		-C igblast \
+		-D ~/bcr_2024/wu_practice \
+		-E 12 \
+		-F true  \
+		-G true  \
+		-H true \
+		-I true \
+		-J ~/bcr_2024/wu_practice/igblast-1.22.0 \
+		-K ~/bcr_2024/wu_practice/igblast-1.22.0/bin/igblastn \
+		-L ~/bcr_2024/wu_practice/ref_germline/imgt_select/IMGT_vquest_release202518-3/Homo_sapiens/IG/ \
+		-M human \
+		-N Ig \
+		-O imgt_no_dup_hs_IG_V_202518-3 \
+		-P imgt_no_dup_hs_IG_D_202518-3 \
+		-Q imgt_no_dup_hs_IG_J_202518-3 \
+		-r true \
+		-s ncbi_human_c_genes \
+		-R blast \
+		-T false \
+		-W airr \
+		-X ~/c2b2/bcr_qc_wrapper.R \
+		-Y ~/c2b2/bcr_qc.R \
+		-Z  true -1  false -2  false \
+		-3  v_call -4  d_call -5  j_call -6  c_call \
+		-7  sequence_alignment -8  germline_alignment \
+		-9  10  -a  cdr3 \
+		-b NA -c  false \
+		-d 4 -e  false \
+		-f  germline_alignment \
+		-g 'PRCONS, CREGION, germline_alignment, cdr3, productive' \
+		-i  cdr3 -j locus -k  NA -m sequence_id -n  NA -o  v_call \
+		-p productive -q  true

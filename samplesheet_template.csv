@@ -1,0 +1,5 @@
+sample_id,filename_R1,filename_R2,filename,subject_id,species,tissue,pcr_target_locus,single_cell,sex,age,biomaterial_provider
+sample01,sample01_R1.fastq.gz,sample01_R2.fastq.gz,,Subject01,human,blood,IG,FALSE,female,53,facility_A
+sample02,sample02_R1.fastq.gz,sample02_R2.fastq.gz,,Subject01,human,blood,IG,FALSE,female,53,facility_A
+sample03,,,/path/to/sample03.fasta,Subject02,human,PBMC,IG,FALSE,male,40,facility_B
+sample04,,,/path/to/sc5p_airr.tsv,Subject03,human,PBMC,IG,TRUE,NA,NA,10x_Genomics

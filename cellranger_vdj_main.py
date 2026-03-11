@@ -23,15 +23,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import List
 
-
-def parse_bool(value: str) -> bool:
-    """Parse a truthy/falsy string to bool."""
-    value = value.lower()
-    if value in {"true", "t", "1", "yes", "y"}:
-        return True
-    if value in {"false", "f", "0", "no", "n"}:
-        return False
-    raise argparse.ArgumentTypeError(f"cannot interpret '{value}' as boolean")
+from bcr_utils import parse_bool
 
 
 def get_args() -> argparse.Namespace:
