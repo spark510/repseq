@@ -28,3 +28,10 @@ from bcr_mutation import calc_mutation_metrics, translate_sequence, CODON_TABLE 
 from bcr_qc import perform_qc, split_db  # noqa: F401
 from bcr_tigger import genotype_v_call  # noqa: F401
 from bcr_collapse import collapse_duplicates, verify_collapse  # noqa: F401
+from bcr_germline import (  # noqa: F401
+    build_germline,
+    build_clonal_germline,
+    create_germlines,
+    read_germline_fastas,
+)
+from bcr_makedb import make_db, read_fasta_dict  # noqa: F401

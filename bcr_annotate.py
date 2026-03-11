@@ -21,6 +21,7 @@ import pandas as pd
 
 from bcr_utils import parse_bool
 from bcr_qc import perform_qc, split_db
+from bcr_makedb import make_db
 
 
 def run_cmd(
@@ -194,11 +195,8 @@ def main(argv: Iterable[str] | None = None) -> None:
     path_csv = path_aux / f"{chain_type}_input_annotate_{args.project_id}_{args.run_type}.csv"
 
     # Initial logging
-    try:
-        run_cmd(["MakeDb.py", "--version"], path_log)
-    except FileNotFoundError:
-        with path_log.open("a") as log_fh:
-            log_fh.write("MakeDb.py not found; continuing.\n")
+    with path_log.open("a") as log_fh:
+        log_fh.write("MakeDb: using native bcr_makedb (no Change-O dependency)\n")
     try:
         run_cmd([str(Path(args.path_igblastn).expanduser().resolve()), "-version"], path_log)
     except FileNotFoundError:
@@ -294,7 +292,7 @@ def main(argv: Iterable[str] | None = None) -> None:
                 cmd_ig.extend(["-c_region_db", str(path_ig_db_c)])
             run_cmd(cmd_ig, path_log_id, env=env)
 
-        # MakeDb
+        # MakeDb (native — no Change-O subprocess)
         path_mk = path_output_id / f"{sample_id}_db-pass.tsv"
         if bool_mk:
             if args.annotator == "igblast":
@@ -310,29 +308,21 @@ def main(argv: Iterable[str] | None = None) -> None:
                 if not ref_files:
                     with path_log_id.open("a") as log_fh:
                         log_fh.write(f"No reference fastas found with pattern {ref_pattern}\n")
-                cmd_mk = [
-                    "MakeDb.py",
-                    args.annotator,
-                    "--outdir",
-                    str(path_output_id),
-                    "--outname",
-                    sample_id,
-                    "--log",
-                    str(path_output_id / f"log_makedb_{args.annotator}_{sample_id}.log"),
-                    "--failed",
-                    "--extended",
-                    "--format",
-                    args.mk_format,
-                    "-i",
-                    str(path_align),
-                    "-s",
-                    str(path_input_ig),
-                ]
-                if ref_files:
-                    cmd_mk.extend(["-r", *ref_files])
-                if mk_10x and csv_10x:
-                    cmd_mk.extend(["--10x", str(csv_10x)])
-                run_cmd(cmd_mk, path_log_id)
+
+                mk_result = make_db(
+                    aligner_file=str(path_align),
+                    seq_file=str(path_input_ig),
+                    ref_paths=ref_files if ref_files else [],
+                    annotator=args.annotator,
+                    out_format=args.mk_format,
+                    out_dir=str(path_output_id),
+                    out_name=sample_id,
+                    extended=True,
+                    cellranger_file=str(csv_10x) if mk_10x and csv_10x else None,
+                )
+                with path_log_id.open("a") as log_fh:
+                    log_fh.write(f"MakeDb pass: {mk_result.get('pass')}\n")
+                    log_fh.write(f"MakeDb fail: {mk_result.get('fail')}\n")
             else:
                 with path_log_id.open("a") as log_fh:
                     log_fh.write(f"{path_align} does not exist.\n")

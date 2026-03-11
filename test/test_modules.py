@@ -36,6 +36,8 @@ from bcr_partition_ops import partition_by_vjl
 from bcr_distance import dist_to_nearest_within, estimate_threshold
 from bcr_clone_info import summarize_clone
 from tcr_clone import define_tcr_clone
+from bcr_germline import build_germline, build_clonal_germline, read_germline_fastas, create_germlines
+from bcr_makedb import make_db, read_fasta_dict, _parse_igblast_fmt7_blocks, _detect_airr_format
 
 
 # ---------------------------------------------------------------------------
@@ -729,6 +731,412 @@ class TestQCWrapperCLI(unittest.TestCase):
             ])
             self.assertTrue(os.path.exists(os.path.join(tmpdir, "test_qc-pass.tsv")))
             self.assertTrue(os.path.exists(os.path.join(tmpdir, "test_qc-fail.tsv")))
+
+
+# ---------------------------------------------------------------------------
+# bcr_germline
+# ---------------------------------------------------------------------------
+class TestBuildGermline(unittest.TestCase):
+    """Tests for native germline reconstruction."""
+
+    def _make_refs(self):
+        return {
+            "IGHV1-2*01": "A" * 50 + "..." + "G" * 50,  # 103 chars with IMGT gap
+            "IGHD3-10*01": "CCCCCCCCCC",  # 10 nt
+            "IGHJ4*01": "T" * 30,  # 30 nt
+        }
+
+    def test_build_germline_basic(self):
+        refs = self._make_refs()
+        # V: pos 1-20 (20nt), D: pos 1-5 (5nt), J: pos 1-10 (10nt), np1=3, np2=2 → total=40
+        row = {
+            "sequence_alignment": "X" * 40,
+            "v_call": "IGHV1-2*01",
+            "d_call": "IGHD3-10*01",
+            "j_call": "IGHJ4*01",
+            "v_germline_start": 1,
+            "v_germline_end": 20,
+            "d_germline_start": 1,
+            "d_germline_end": 5,
+            "j_germline_start": 1,
+            "j_germline_end": 10,
+            "np1_length": 3,
+            "np2_length": 2,
+        }
+        germlines, genes = build_germline(row, refs)
+        self.assertIsNotNone(germlines)
+        self.assertEqual(len(germlines["full"]), 40)
+        self.assertEqual(genes["v"], "IGHV1-2*01")
+        self.assertEqual(genes["d"], "IGHD3-10*01")
+        self.assertEqual(genes["j"], "IGHJ4*01")
+        # V region = 20 A's
+        self.assertEqual(germlines["vonly"], "A" * 20)
+        # Regions encoding
+        self.assertEqual(germlines["regions"], "V" * 20 + "N" * 3 + "D" * 5 + "N" * 2 + "J" * 10)
+
+    def test_build_germline_missing_allele(self):
+        refs = {"IGHV1-2*01": "A" * 50}
+        row = {
+            "sequence_alignment": "X" * 30,
+            "v_call": "IGHV1-2*01",
+            "d_call": "IGHD_UNKNOWN*01",
+            "j_call": "IGHJ4*01",
+            "v_germline_start": 1, "v_germline_end": 20,
+            "d_germline_start": 1, "d_germline_end": 5,
+            "j_germline_start": 1, "j_germline_end": 10,
+            "np1_length": 0, "np2_length": 0,
+        }
+        germlines, genes = build_germline(row, refs)
+        self.assertIsNone(germlines)
+
+    def test_build_germline_no_d(self):
+        """Records without a D call should still succeed (D is empty)."""
+        refs = {
+            "IGHV1-2*01": "A" * 50,
+            "IGHJ4*01": "T" * 30,
+        }
+        row = {
+            "sequence_alignment": "X" * 35,
+            "v_call": "IGHV1-2*01",
+            "d_call": "",
+            "j_call": "IGHJ4*01",
+            "v_germline_start": 1, "v_germline_end": 20,
+            "d_germline_start": 0, "d_germline_end": 0,
+            "j_germline_start": 1, "j_germline_end": 10,
+            "np1_length": 3, "np2_length": 2,
+        }
+        germlines, genes = build_germline(row, refs)
+        self.assertIsNotNone(germlines)
+        self.assertEqual(len(germlines["full"]), 35)
+
+    def test_build_germline_dmask(self):
+        refs = {
+            "IGHV1-2*01": "A" * 50,
+            "IGHD3-10*01": "C" * 10,
+            "IGHJ4*01": "T" * 30,
+        }
+        row = {
+            "sequence_alignment": "X" * 40,
+            "v_call": "IGHV1-2*01",
+            "d_call": "IGHD3-10*01",
+            "j_call": "IGHJ4*01",
+            "v_germline_start": 1, "v_germline_end": 20,
+            "d_germline_start": 1, "d_germline_end": 5,
+            "j_germline_start": 1, "j_germline_end": 10,
+            "np1_length": 3, "np2_length": 2,
+        }
+        germlines, _ = build_germline(row, refs)
+        # dmask: V(20) + N(10, masking np1+D+np2) + J(10)
+        self.assertEqual(germlines["dmask"][:20], "A" * 20)
+        self.assertEqual(germlines["dmask"][20:30], "N" * 10)
+        self.assertEqual(germlines["dmask"][30:40], "T" * 10)
+
+
+class TestBuildClonalGermline(unittest.TestCase):
+    def test_consensus_picks_most_common_vj(self):
+        refs = {
+            "IGHV1-2*01": "A" * 100,
+            "IGHV1-2*02": "G" * 100,
+            "IGHD3-10*01": "C" * 10,
+            "IGHJ4*01": "T" * 50,
+        }
+        base = {
+            "d_call": "IGHD3-10*01",
+            "j_call": "IGHJ4*01",
+            "v_germline_start": 1, "v_germline_end": 20,
+            "d_germline_start": 1, "d_germline_end": 5,
+            "j_germline_start": 1, "j_germline_end": 10,
+            "np1_length": 3, "np2_length": 2,
+        }
+        rows = [
+            pd.Series({**base, "sequence_id": "s1", "sequence_alignment": "X" * 40, "v_call": "IGHV1-2*01"}),
+            pd.Series({**base, "sequence_id": "s2", "sequence_alignment": "X" * 40, "v_call": "IGHV1-2*01"}),
+            pd.Series({**base, "sequence_id": "s3", "sequence_alignment": "X" * 40, "v_call": "IGHV1-2*02"}),
+        ]
+        germlines, genes = build_clonal_germline(rows, refs)
+        self.assertIsNotNone(germlines)
+        # Consensus V should be *01 (2 vs 1)
+        self.assertEqual(genes["v"], "IGHV1-2*01")
+        self.assertEqual(germlines["vonly"], "A" * 20)
+
+
+class TestReadGermlineFastas(unittest.TestCase):
+    def test_read_fasta(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".fasta", delete=False) as f:
+            f.write(">IGHV1-2*01\nATGATGATG\nCCCCCC\n>IGHJ4*01\nTTTTTT\n")
+            f.flush()
+            refs = read_germline_fastas([f.name])
+        self.assertEqual(refs["IGHV1-2*01"], "ATGATGATGCCCCCC")
+        self.assertEqual(refs["IGHJ4*01"], "TTTTTT")
+        os.unlink(f.name)
+
+
+class TestCreateGermlinesCLI(unittest.TestCase):
+    """Integration test for bcr_createGermlines.py CLI."""
+
+    def test_create_germlines_end_to_end(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Create reference FASTA
+            ref_v = os.path.join(tmpdir, "v.fasta")
+            ref_d = os.path.join(tmpdir, "d.fasta")
+            ref_j = os.path.join(tmpdir, "j.fasta")
+            with open(ref_v, "w") as f:
+                f.write(">IGHV1-2*01\n" + "A" * 100 + "\n")
+            with open(ref_d, "w") as f:
+                f.write(">IGHD3-10*01\n" + "C" * 20 + "\n")
+            with open(ref_j, "w") as f:
+                f.write(">IGHJ4*01\n" + "T" * 50 + "\n")
+
+            # Create input TSV
+            db_path = os.path.join(tmpdir, "input.tsv")
+            pd.DataFrame({
+                "sequence_id": ["seq1", "seq2"],
+                "sequence_alignment": ["X" * 40, "X" * 40],
+                "v_call": ["IGHV1-2*01", "IGHV1-2*01"],
+                "d_call": ["IGHD3-10*01", "IGHD3-10*01"],
+                "j_call": ["IGHJ4*01", "IGHJ4*01"],
+                "v_germline_start": [1, 1],
+                "v_germline_end": [20, 20],
+                "d_germline_start": [1, 1],
+                "d_germline_end": [5, 5],
+                "j_germline_start": [1, 1],
+                "j_germline_end": [10, 10],
+                "np1_length": [3, 3],
+                "np2_length": [2, 2],
+                "clone_id": ["c1", "c1"],
+            }).to_csv(db_path, sep="\t", index=False)
+
+            # Create subject CSV
+            csv_path = os.path.join(tmpdir, "subjects.csv")
+            with open(csv_path, "w") as f:
+                f.write(f"s1,{db_path}\n")
+
+            # Run via bcr_createGermlines_cli
+            from bcr_createGermlines_cli import main as cg_main
+            outdir = os.path.join(tmpdir, "out")
+            cg_main([
+                "-A", csv_path,
+                "-B", outdir,
+                "-C", ref_v,
+                "-D", ref_d,
+                "-E", ref_j,
+                "-G", "sequence_alignment",
+                "-H", "v_call",
+                "-I", "d_call",
+                "-J", "j_call",
+                "-K", "clone_id",
+                "-L", "airr",
+            ])
+
+            # Check output
+            pass_file = os.path.join(outdir, "s1_heavy_germ-pass.tsv")
+            self.assertTrue(os.path.exists(pass_file), f"Expected {pass_file}")
+            result = pd.read_csv(pass_file, sep="\t")
+            self.assertIn("germline_alignment", result.columns)
+            self.assertIn("germline_alignment_d_mask", result.columns)
+            self.assertIn("germline_alignment_v_region", result.columns)
+            self.assertIn("germline_regions", result.columns)
+            self.assertEqual(len(result), 2)
+
+
+# ---------------------------------------------------------------------------
+# bcr_makedb
+# ---------------------------------------------------------------------------
+class TestReadFastaDict(unittest.TestCase):
+    def test_read_fasta(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".fasta", delete=False) as f:
+            f.write(">seq1 some description\nATGATG\nCCCCCC\n>seq2\nTTTTTT\n")
+            f.flush()
+            d = read_fasta_dict(f.name)
+        self.assertEqual(d["seq1 some description"], "ATGATGCCCCCC")
+        self.assertEqual(d["seq1"], "ATGATGCCCCCC")  # short key alias
+        self.assertEqual(d["seq2"], "TTTTTT")
+        os.unlink(f.name)
+
+
+class TestDetectAIRRFormat(unittest.TestCase):
+    def test_detect_airr(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".tsv", delete=False) as f:
+            f.write("sequence_id\tsequence\tv_call\n")
+            f.write("s1\tATG\tIGHV1-2*01\n")
+            f.flush()
+            self.assertTrue(_detect_airr_format(Path(f.name)))
+        os.unlink(f.name)
+
+    def test_detect_fmt7(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".fmt7", delete=False) as f:
+            f.write("# IGBLASTN 2.12.0+\n# Query: seq1\n")
+            f.flush()
+            self.assertFalse(_detect_airr_format(Path(f.name)))
+        os.unlink(f.name)
+
+
+class TestParseIgblastFmt7(unittest.TestCase):
+    def test_parse_basic_block(self):
+        fmt7_text = """\
+# IGBLASTN 2.12.0+
+# Query: seq001
+# Database: /path/to/db
+# Domain classification requested: imgt
+
+# V-(D)-J rearrangement summary for query sequence (Top V gene match, Top D gene match, Top J gene match, Chain type, stop codon, V-J frame, Productive, Strand)
+IGHV1-69*01\tIGHD3-10*01\tIGHJ6*01\tVH\tNo\tIn-frame\tYes\t+
+
+# V-(D)-J junction details based on top germline gene matches (V end, V-D junction, D region, D-J junction, J start).
+CATGT\tCCAGA\tGTATAGCAGTGG\tCTTT\tTGGGG
+
+# Hit table (the first field indicates the V, D, J, or C hit)
+# Fields: query acc., subject acc., % identity, alignment length, mismatches, gap openings, gaps, q. start, q. end, s. start, s. end, evalue, bit score, query seq, subject seq, BTOP
+V\tIGHV1-69*01\t98.28\t290\t5\t0\t0\t1\t290\t1\t290\t2e-140\t500\tCAGGTTCAG\tCAGGTTCAG\t290
+D\tIGHD3-10*01\t100.00\t12\t0\t0\t0\t295\t306\t7\t18\t4e-04\t30\tGTATAGCAGTGG\tGTATAGCAGTGG\t12
+J\tIGHJ6*01\t100.00\t20\t0\t0\t0\t315\t334\t44\t63\t3e-05\t40\tTGGGGGGGGGGGGGGGGGGG\tTGGGGGGGGGGGGGGGGGGG\t20
+
+Total queries = 1
+"""
+        records = _parse_igblast_fmt7_blocks(fmt7_text.splitlines())
+        self.assertEqual(len(records), 1)
+        rec = records[0]
+        self.assertEqual(rec["sequence_id"], "seq001")
+        self.assertEqual(rec["v_call"], "IGHV1-69*01")
+        self.assertEqual(rec["d_call"], "IGHD3-10*01")
+        self.assertEqual(rec["j_call"], "IGHJ6*01")
+        self.assertEqual(rec["productive"], "T")
+        self.assertEqual(rec["locus"], "IGH")
+        self.assertEqual(len(rec["hits"]), 3)
+        # V hit
+        v_hit = rec["hits"][0]
+        self.assertEqual(v_hit["segment"], "V")
+        self.assertEqual(v_hit["q_start"], 1)
+        self.assertEqual(v_hit["q_end"], 290)
+
+
+class TestMakeDbAIRR(unittest.TestCase):
+    """Integration test for make_db with AIRR format input."""
+
+    def test_make_db_airr(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Reference FASTAs
+            ref_v = os.path.join(tmpdir, "v.fasta")
+            ref_d = os.path.join(tmpdir, "d.fasta")
+            ref_j = os.path.join(tmpdir, "j.fasta")
+            with open(ref_v, "w") as f:
+                f.write(">IGHV1-2*01\n" + "A" * 100 + "\n")
+            with open(ref_d, "w") as f:
+                f.write(">IGHD3-10*01\n" + "C" * 20 + "\n")
+            with open(ref_j, "w") as f:
+                f.write(">IGHJ4*01\n" + "T" * 50 + "\n")
+
+            # Input FASTA
+            fasta_path = os.path.join(tmpdir, "input.fasta")
+            with open(fasta_path, "w") as f:
+                f.write(">seq1\n" + "X" * 40 + "\n")
+                f.write(">seq2\n" + "Y" * 40 + "\n")
+
+            # IgBLAST AIRR output (format 19)
+            airr_path = os.path.join(tmpdir, "igblast.tsv")
+            pd.DataFrame({
+                "sequence_id": ["seq1", "seq2"],
+                "sequence": ["X" * 40, "Y" * 40],
+                "sequence_alignment": ["X" * 40, "Y" * 40],
+                "v_call": ["IGHV1-2*01", "IGHV1-2*01"],
+                "d_call": ["IGHD3-10*01", "IGHD3-10*01"],
+                "j_call": ["IGHJ4*01", "IGHJ4*01"],
+                "productive": ["T", "T"],
+                "locus": ["IGH", "IGH"],
+                "junction": ["ATGATG", "ATGATG"],
+                "junction_aa": ["MM", "MM"],
+                "v_germline_start": [1, 1],
+                "v_germline_end": [20, 20],
+                "d_germline_start": [1, 1],
+                "d_germline_end": [5, 5],
+                "j_germline_start": [1, 1],
+                "j_germline_end": [10, 10],
+                "np1_length": [3, 3],
+                "np2_length": [2, 2],
+            }).to_csv(airr_path, sep="\t", index=False)
+
+            # Run make_db
+            result = make_db(
+                aligner_file=airr_path,
+                seq_file=fasta_path,
+                ref_paths=[ref_v, ref_d, ref_j],
+                out_dir=tmpdir,
+                out_name="test",
+                validate="gentle",
+            )
+
+            self.assertIsNotNone(result["pass"])
+            pass_df = pd.read_csv(result["pass"], sep="\t")
+            self.assertEqual(len(pass_df), 2)
+            self.assertIn("germline_alignment", pass_df.columns)
+            self.assertIn("sequence_id", pass_df.columns)
+
+
+class TestMakeDbFmt7(unittest.TestCase):
+    """Integration test for make_db with format 7 input."""
+
+    def test_make_db_fmt7(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Reference FASTAs
+            ref_v = os.path.join(tmpdir, "v.fasta")
+            ref_d = os.path.join(tmpdir, "d.fasta")
+            ref_j = os.path.join(tmpdir, "j.fasta")
+            v_seq = "A" * 100
+            d_seq = "C" * 20
+            j_seq = "T" * 50
+            with open(ref_v, "w") as f:
+                f.write(f">IGHV1-69*01\n{v_seq}\n")
+            with open(ref_d, "w") as f:
+                f.write(f">IGHD3-10*01\n{d_seq}\n")
+            with open(ref_j, "w") as f:
+                f.write(f">IGHJ6*01\n{j_seq}\n")
+
+            # Input FASTA
+            fasta_path = os.path.join(tmpdir, "input.fasta")
+            with open(fasta_path, "w") as f:
+                f.write(">seq001\n" + "G" * 50 + "\n")
+
+            # IgBLAST format 7 output
+            fmt7_path = os.path.join(tmpdir, "igblast.fmt7")
+            with open(fmt7_path, "w") as f:
+                f.write("# IGBLASTN 2.12.0+\n")
+                f.write("# Query: seq001\n")
+                f.write("# Database: test\n")
+                f.write("# Domain classification requested: imgt\n")
+                f.write("\n")
+                f.write("# V-(D)-J rearrangement summary\n")
+                f.write("IGHV1-69*01\tIGHD3-10*01\tIGHJ6*01\tVH\tNo\tIn-frame\tYes\t+\n")
+                f.write("\n")
+                f.write("# V-(D)-J junction details\n")
+                f.write("CAT\tCC\tGTA\tCT\tTGG\n")
+                f.write("\n")
+                f.write("# Hit table\n")
+                f.write("# Fields: ...\n")
+                f.write("V\tIGHV1-69*01\t98.0\t30\t1\t0\t0\t1\t30\t1\t30\t1e-10\t100\n")
+                f.write("D\tIGHD3-10*01\t100.0\t5\t0\t0\t0\t34\t38\t3\t7\t1e-5\t30\n")
+                f.write("J\tIGHJ6*01\t100.0\t10\t0\t0\t0\t41\t50\t1\t10\t1e-5\t40\n")
+
+            result = make_db(
+                aligner_file=fmt7_path,
+                seq_file=fasta_path,
+                ref_paths=[ref_v, ref_d, ref_j],
+                out_dir=tmpdir,
+                out_name="test_fmt7",
+                validate="gentle",
+            )
+
+            self.assertIsNotNone(result["pass"])
+            pass_df = pd.read_csv(result["pass"], sep="\t")
+            self.assertEqual(len(pass_df), 1)
+            self.assertEqual(pass_df.iloc[0]["v_call"], "IGHV1-69*01")
+            self.assertEqual(pass_df.iloc[0]["sequence_id"], "seq001")
 
 
 # ---------------------------------------------------------------------------
