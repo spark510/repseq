@@ -16,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterable, List, Tuple
 
-from bcr_utils import parse_bool
+from repseq.utils import parse_bool
 
 
 def run_cmd(cmd: List[str], log_path: Path) -> None:

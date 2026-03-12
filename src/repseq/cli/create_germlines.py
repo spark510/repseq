@@ -14,10 +14,10 @@ import sys
 from pathlib import Path
 from typing import Iterable
 
-from bcr_germline import create_germlines
-from bcr_utils import parse_bool
+from repseq.germline import create_germlines
+from repseq.utils import parse_bool
 
-log = logging.getLogger("c2b2")
+log = logging.getLogger("repseq")
 
 
 def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:

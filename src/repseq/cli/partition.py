@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from bcr_partition_ops import partition_by_vjl
-from bcr_utils import parse_bool
+from repseq.partition import partition_by_vjl
+from repseq.utils import parse_bool
 
 
 def _load_table(path: str | Path) -> pd.DataFrame:

@@ -14,9 +14,9 @@ from pathlib import Path
 
 import pandas as pd
 
-log = logging.getLogger("c2b2")
+log = logging.getLogger("repseq")
 
-from bcr_clone_info import summarize_clone
+from repseq.clone_info import summarize_clone
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

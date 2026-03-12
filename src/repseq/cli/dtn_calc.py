@@ -9,8 +9,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from bcr_distance import dist_to_nearest_within, dist_to_nearest_between, estimate_threshold
-from bcr_utils import parse_bool
+from repseq.distance import dist_to_nearest_within, dist_to_nearest_between, estimate_threshold
+from repseq.utils import parse_bool
 
 
 def parse_args() -> argparse.Namespace:

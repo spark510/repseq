@@ -11,9 +11,9 @@ import argparse
 import logging
 from pathlib import Path
 
-from bcr_utils import parse_bool
+from repseq.utils import parse_bool
 
-log = logging.getLogger("c2b2")
+log = logging.getLogger("repseq")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -45,7 +45,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def run_python_engine(args: argparse.Namespace) -> None:
     import pandas as pd
 
-    from bcr_tigger import genotype_v_call
+    from repseq.tigger import genotype_v_call
 
     path_work = Path(args.path_work)
     path_work.mkdir(parents=True, exist_ok=True)

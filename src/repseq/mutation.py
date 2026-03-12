@@ -8,7 +8,7 @@ Reference: old/bcr_mutation_functions.R (calc_aa_mutation, parse_shazam_mutation
 from __future__ import annotations
 from typing import Optional
 import numpy as np
-from bcr_utils import ACGT
+from repseq.utils import ACGT
 
 
 # Standard genetic code

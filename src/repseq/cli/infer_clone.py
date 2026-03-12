@@ -15,10 +15,10 @@ from typing import List
 
 import pandas as pd
 
-from bcr_native_clone import define_clone_db
-from bcr_utils import parse_bool
+from repseq.clone import define_clone_db
+from repseq.utils import parse_bool
 
-log = logging.getLogger("c2b2")
+log = logging.getLogger("repseq")
 
 
 def _parse_threshold_map(threshold: str, subjects: List[str]) -> dict[str, float]:

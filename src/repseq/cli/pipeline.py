@@ -26,7 +26,7 @@ try:
 except ImportError:
     yaml = None  # type: ignore[assignment]
 
-log = logging.getLogger("c2b2")
+log = logging.getLogger("repseq")
 
 
 # ---------------------------------------------------------------------------
@@ -101,7 +101,7 @@ class WorkflowConfig:
     run_id: str = "run_251202_snu"
     run_type: str = "bulk"
     dataset_root: Path = Path("~/bcr_2024/wu_practice").expanduser()
-    conda_env: str | None = "c2b2"
+    conda_env: str | None = "repseq"
     imgt_release: str = "IMGT_vquest_release202518-3"
     igblast_dirname: str = "igblast-1.22.0"
     imgt_v: str = "imgt_no_dup_hs_IG_V_202518-3"
@@ -554,19 +554,12 @@ class BCRWorkflow:
                 annotate_csv = c.aux_dir() / f"bcr_input_annotate_{c.run_id}_{c.run_type}.csv"
                 self._assert_exists(annotate_csv, "annotate input CSV")
 
-        # Helper scripts (root first, then old/ fallback).
-        helper_names = [
-            "bcr_qc_wrapper.py",
-            "bcr_native_ops.py",
-            "bcr_partition.py",
-            "bcr_dtn_calc.py",
-            "bcr_dtn_visualize.py",
-            "bcr_infer_clone_wrapper.py",
-            "bcr_collapse_duplicates_wrapper.py",
-            "bcr_mutation_wrapper.py",
-        ]
-        for name in helper_names:
-            self._repo_or_old_script(name)
+        # Verify repseq package is importable
+        try:
+            import repseq  # noqa: F401
+        except ImportError:
+            log.warning("[preflight] repseq package not installed; run 'pip install -e .'")
+
 
     # -----------------------------------------------------------------------
     # Steps
@@ -587,8 +580,7 @@ class BCRWorkflow:
                 "Uncomment and fill the 'preprocess:' section in pipeline_config.yml"
             )
         cmd = [
-            sys.executable,
-            str(self._repo_script("bcr_bulk_abseq.py")),
+            sys.executable, "-m", "repseq.cli.bulk_abseq",
             "-J", c.run_id,
             "-T", str(c.dataset_root),
             "-Y", str(c.nproc),
@@ -612,8 +604,7 @@ class BCRWorkflow:
     def annotate(self, *, dry_run: bool = False) -> None:
         c = self.config
         cmd = [
-            sys.executable,
-            str(self._repo_script("bcr_annotate.py")),
+            sys.executable, "-m", "repseq.cli.annotate",
             "-A", c.run_id,
             "-B", c.run_type,
             "-C", "igblast",
@@ -636,8 +627,8 @@ class BCRWorkflow:
             "-R", "blast",
             "-T", "false",
             "-W", "airr",
-            "-X", str(self._repo_script("bcr_qc.py")),
-            "-Y", str(self._repo_script("bcr_qc.py")),
+            "-X", "repseq.qc",
+            "-Y", "repseq.qc",
             "-Z", "true",
             "-1", "false",
             "-2", "false",
@@ -671,8 +662,7 @@ class BCRWorkflow:
         tigger_dir = c.data_dir() / "tigger"
         self._ensure_dirs(tigger_dir)
         cmd = [
-            sys.executable,
-            str(self._repo_script("bcr_tigger_wrapper.py")),
+            sys.executable, "-m", "repseq.cli.tigger",
             "--pathCSV",
             str(c.aux_dir() / f"bcr_input_tigger_{c.run_id}_{c.run_type}.csv"),
             "--pathIMGT",
@@ -689,8 +679,7 @@ class BCRWorkflow:
         partition_dir = c.data_dir() / "partition"
         self._ensure_dirs(partition_dir)
         cmd = [
-            sys.executable,
-            str(self._repo_script("bcr_partition.py")),
+            sys.executable, "-m", "repseq.cli.partition",
             "--calcBetween", "TRUE",
             "--calcWithin", "TRUE",
             "--colV", c.col_v_genotyped,
@@ -706,8 +695,7 @@ class BCRWorkflow:
         dtn_dir = c.data_dir() / "dtn_calc"
         self._ensure_dirs(dtn_dir)
         cmd = [
-            sys.executable,
-            str(self._repo_script("bcr_dtn_calc.py")),
+            sys.executable, "-m", "repseq.cli.dtn_calc",
             "--calcBetween", "FALSE",
             "--calcWithin", "TRUE",
             "--colV", c.col_v_genotyped,
@@ -723,12 +711,11 @@ class BCRWorkflow:
         infer_clone_dir = c.data_dir() / "infer_clone"
         self._ensure_dirs(infer_clone_dir)
         cmd = [
-            sys.executable,
-            str(self._repo_script("bcr_dtn_visualize.py")),
+            sys.executable, "-m", "repseq.cli.dtn_visualize",
             "--pathCSV",
             str(c.aux_dir() / f"bcr_input_dtn_visual_{c.run_id}_{c.run_type}.csv"),
             "--pathWork", str(dtn_dir) + "/",
-            "--pathHelper", str(self._repo_script("bcr_native_ops.py")),
+            "--pathHelper", "repseq.compat",
             "--plotWithin", "TRUE",
             "--plotBetween", "FALSE",
             "--colSubj", c.col_subject,
@@ -741,8 +728,7 @@ class BCRWorkflow:
         infer_clone_dir = c.data_dir() / "infer_clone"
         self._ensure_dirs(infer_clone_dir)
         cmd = [
-            sys.executable,
-            str(self._repo_script("bcr_infer_clone_wrapper.py")),
+            sys.executable, "-m", "repseq.cli.infer_clone",
             "--pathCSV",
             str(c.aux_dir() / f"bcr_input_infer_clone_{c.run_id}_{c.run_type}.csv"),
             "--pathWork", str(infer_clone_dir) + "/",
@@ -758,8 +744,7 @@ class BCRWorkflow:
         create_dir = c.data_dir() / "create_germline"
         self._ensure_dirs(create_dir)
         cmd = [
-            sys.executable,
-            str(self._repo_script("bcr_createGermlines_cli.py")),
+            sys.executable, "-m", "repseq.cli.create_germlines",
             "-A", str(c.aux_dir() / "subj_info_createGermlines.csv"),
             "-B", str(create_dir),
             "-C", str(c.imgt_root() / c.imgt_v_concat),
@@ -780,8 +765,7 @@ class BCRWorkflow:
         collapse_dir = c.data_dir() / "collapse_dup"
         self._ensure_dirs(collapse_dir)
         cmd = [
-            sys.executable,
-            str(self._repo_script("bcr_collapse_duplicates_wrapper.py")),
+            sys.executable, "-m", "repseq.cli.collapse",
             "--pathCSV",
             str(c.aux_dir() / f"bcr_input_collapse_duplicate_{c.run_id}_{c.run_type}.csv"),
             "--colID", c.col_seq_id,
@@ -799,8 +783,7 @@ class BCRWorkflow:
         mutation_dir = c.data_dir() / "mutation"
         self._ensure_dirs(mutation_dir)
         cmd = [
-            sys.executable,
-            str(self._repo_script("bcr_mutation_wrapper.py")),
+            sys.executable, "-m", "repseq.cli.mutation",
             "--saveAsTSV", "TRUE",
             "--colGerm", c.col_germ_alignment,
             "--pathCSV",

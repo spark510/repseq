@@ -11,7 +11,7 @@ from typing import Optional, Sequence
 import numpy as np
 import pandas as pd
 
-from bcr_utils import ACGT
+from repseq.utils import ACGT
 
 
 def _make_unique(vec: Sequence[str]) -> list[str]:

@@ -19,9 +19,9 @@ import glob
 
 import pandas as pd
 
-from bcr_utils import parse_bool
-from bcr_qc import perform_qc, split_db
-from bcr_makedb import make_db
+from repseq.utils import parse_bool
+from repseq.qc import perform_qc, split_db
+from repseq.makedb import make_db
 
 
 def run_cmd(
@@ -34,7 +34,7 @@ def run_cmd(
     import logging
     import time
 
-    log = logging.getLogger("c2b2")
+    log = logging.getLogger("repseq")
     log_path.parent.mkdir(parents=True, exist_ok=True)
     for attempt in range(1, retries + 1):
         try:

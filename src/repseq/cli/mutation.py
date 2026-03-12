@@ -12,9 +12,9 @@ import logging
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
-from bcr_utils import parse_bool
+from repseq.utils import parse_bool
 
-log = logging.getLogger("c2b2")
+log = logging.getLogger("repseq")
 
 
 def _csv_to_list(v: str | None) -> list[str] | None:
@@ -82,7 +82,7 @@ def _compute_row_mutations(germ_seq: str, obsv_seq: str,
 def run_python_engine(args: argparse.Namespace) -> None:
     import pandas as pd
 
-    from bcr_mutation import calc_mutation_metrics
+    from repseq.mutation import calc_mutation_metrics
 
     subj_info = pd.read_csv(args.path_csv)
     path_work = Path(args.path_work)

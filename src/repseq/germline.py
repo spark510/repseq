@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pandas as pd
 
-log = logging.getLogger("c2b2")
+log = logging.getLogger("repseq")
 
 # ---------------------------------------------------------------------------
 # Gene-call parsing (ported from changeo.Gene)

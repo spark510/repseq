@@ -1,23 +1,18 @@
 #!/usr/bin/env python3
-"""Unit tests for c2b2 Python modules.
+"""Unit tests for repseq Python modules.
 
-Run with: python -m pytest test/test_modules.py -v
-Or:       python test/test_modules.py
+Run with: python -m pytest tests/test_modules.py -v
 """
 from __future__ import annotations
 
-import sys
 import os
 import unittest
-
-# Ensure repo root is on the path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import numpy as np
 import pandas as pd
 
-from bcr_utils import parse_bool, norm_hamming, pairwise_nearest
-from bcr_qc import (
+from repseq.utils import parse_bool, norm_hamming, pairwise_nearest
+from repseq.qc import (
     check_valid_vj,
     check_chain_consistency,
     check_none_empty,
@@ -29,15 +24,15 @@ from bcr_qc import (
     perform_qc,
     split_db,
 )
-from bcr_mutation import calc_mutation_metrics, translate_sequence, CODON_TABLE
-from bcr_collapse import collapse_duplicates, verify_collapse
-from bcr_tigger import genotype_v_call
-from bcr_partition_ops import partition_by_vjl
-from bcr_distance import dist_to_nearest_within, estimate_threshold
-from bcr_clone_info import summarize_clone
-from tcr_clone import define_tcr_clone
-from bcr_germline import build_germline, build_clonal_germline, read_germline_fastas, create_germlines
-from bcr_makedb import make_db, read_fasta_dict, _parse_igblast_fmt7_blocks, _detect_airr_format
+from repseq.mutation import calc_mutation_metrics, translate_sequence, CODON_TABLE
+from repseq.collapse import collapse_duplicates, verify_collapse
+from repseq.tigger import genotype_v_call
+from repseq.partition import partition_by_vjl
+from repseq.distance import dist_to_nearest_within, estimate_threshold
+from repseq.clone_info import summarize_clone
+from repseq.tcr_clone import define_tcr_clone
+from repseq.germline import build_germline, build_clonal_germline, read_germline_fastas, create_germlines
+from repseq.makedb import make_db, read_fasta_dict, _parse_igblast_fmt7_blocks, _detect_airr_format
 
 
 # ---------------------------------------------------------------------------
@@ -464,7 +459,7 @@ class TestTCRClone(unittest.TestCase):
 import tempfile
 from pathlib import Path
 
-from bcr_pipeline_runner import (
+from repseq.cli.pipeline import (
     parse_samplesheet,
     detect_input_type,
     WorkflowConfig,
@@ -592,7 +587,7 @@ class TestStepNames(unittest.TestCase):
     """Test --start-from / --stop-after validation."""
 
     def test_step_names_constant(self):
-        from bcr_pipeline_runner import STEP_NAMES
+        from repseq.cli.pipeline import STEP_NAMES
         self.assertIn("annotate", STEP_NAMES)
         self.assertIn("mutation", STEP_NAMES)
         self.assertIn("tigger", STEP_NAMES)
@@ -603,7 +598,7 @@ class TestStepNames(unittest.TestCase):
 # ---------------------------------------------------------------------------
 class TestCloneInfoWrapperCLI(unittest.TestCase):
     def test_basic_run(self):
-        from bcr_clone_info_wrapper import main as clone_info_main
+        from repseq.cli.clone_info import main as clone_info_main
 
         with tempfile.TemporaryDirectory() as tmpdir:
             work = os.path.join(tmpdir, "work")
@@ -630,7 +625,7 @@ class TestCloneInfoWrapperCLI(unittest.TestCase):
 
 class TestCollapseWrapperCLI(unittest.TestCase):
     def test_basic_run(self):
-        from bcr_collapse_duplicates_wrapper import main as collapse_main
+        from repseq.cli.collapse import main as collapse_main
 
         with tempfile.TemporaryDirectory() as tmpdir:
             work = os.path.join(tmpdir, "work")
@@ -656,7 +651,7 @@ class TestCollapseWrapperCLI(unittest.TestCase):
 
 class TestMutationWrapperCLI(unittest.TestCase):
     def test_basic_run(self):
-        from bcr_mutation_wrapper import main as mutation_main
+        from repseq.cli.mutation import main as mutation_main
 
         with tempfile.TemporaryDirectory() as tmpdir:
             work = os.path.join(tmpdir, "work")
@@ -682,7 +677,7 @@ class TestMutationWrapperCLI(unittest.TestCase):
 
 class TestTiggerWrapperCLI(unittest.TestCase):
     def test_basic_run(self):
-        from bcr_tigger_wrapper import main as tigger_main
+        from repseq.cli.tigger import main as tigger_main
 
         with tempfile.TemporaryDirectory() as tmpdir:
             work = os.path.join(tmpdir, "work")
@@ -709,7 +704,7 @@ class TestTiggerWrapperCLI(unittest.TestCase):
 
 class TestQCWrapperCLI(unittest.TestCase):
     def test_qc_run(self):
-        from bcr_qc_wrapper import main as qc_main
+        from repseq.cli.qc import main as qc_main
 
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = os.path.join(tmpdir, "db.tsv")
@@ -914,7 +909,7 @@ class TestCreateGermlinesCLI(unittest.TestCase):
                 f.write(f"s1,{db_path}\n")
 
             # Run via bcr_createGermlines_cli
-            from bcr_createGermlines_cli import main as cg_main
+            from repseq.cli.create_germlines import main as cg_main
             outdir = os.path.join(tmpdir, "out")
             cg_main([
                 "-A", csv_path,

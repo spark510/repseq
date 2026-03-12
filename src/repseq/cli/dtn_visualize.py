@@ -11,9 +11,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from bcr_utils import parse_bool
+from repseq.utils import parse_bool
 
-log = logging.getLogger("c2b2")
+log = logging.getLogger("repseq")
 
 
 def parse_args() -> argparse.Namespace:

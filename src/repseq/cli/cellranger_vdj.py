@@ -23,7 +23,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import List
 
-from bcr_utils import parse_bool
+from repseq.utils import parse_bool
 
 
 def get_args() -> argparse.Namespace:

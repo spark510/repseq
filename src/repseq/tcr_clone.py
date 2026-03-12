@@ -14,7 +14,7 @@ from typing import Optional
 
 import pandas as pd
 
-from bcr_partition_ops import partition_by_vjl
+from repseq.partition import partition_by_vjl
 
 
 def define_tcr_clone(

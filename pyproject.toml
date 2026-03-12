@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "repseq"
+version = "0.1.0"
+description = "BCR/TCR repertoire sequencing analysis toolkit"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+dependencies = [
+    "pandas>=2.0",
+    "numpy>=1.24",
+    "matplotlib>=3.7",
+    "scipy>=1.10",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+circos = ["pycirclize>=1.6"]
+
+[project.scripts]
+repseq-pipeline       = "repseq.cli.pipeline:main"
+repseq-annotate       = "repseq.cli.annotate:main"
+repseq-qc             = "repseq.cli.qc:main"
+repseq-tigger         = "repseq.cli.tigger:main"
+repseq-partition      = "repseq.cli.partition:main"
+repseq-dtn-calc       = "repseq.cli.dtn_calc:main"
+repseq-dtn-viz        = "repseq.cli.dtn_visualize:main"
+repseq-infer-clone    = "repseq.cli.infer_clone:main"
+repseq-germlines      = "repseq.cli.create_germlines:main"
+repseq-collapse       = "repseq.cli.collapse:main"
+repseq-mutation       = "repseq.cli.mutation:main"
+repseq-clone-info     = "repseq.cli.clone_info:main"
+repseq-tcr-clone      = "repseq.cli.tcr_clone:main"
+repseq-circos         = "repseq.cli.circos:main"
+repseq-samplesheet    = "repseq.cli.samplesheet:main"
+repseq-bulk-abseq     = "repseq.cli.bulk_abseq:main"
+repseq-bulk-abseq-umi = "repseq.cli.bulk_abseq_umi:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

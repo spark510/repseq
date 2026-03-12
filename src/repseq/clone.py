@@ -22,7 +22,7 @@ from typing import Dict, Iterable, List, Tuple
 import numpy as np
 import pandas as pd
 
-log = logging.getLogger("c2b2")
+log = logging.getLogger("repseq")
 
 ACGT = set("ACGT")
 

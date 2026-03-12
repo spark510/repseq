@@ -11,9 +11,9 @@ import argparse
 import logging
 from pathlib import Path
 
-from bcr_utils import parse_bool
+from repseq.utils import parse_bool
 
-log = logging.getLogger("c2b2")
+log = logging.getLogger("repseq")
 
 
 def _csv_to_list(v: str | None) -> list[str]:
@@ -84,7 +84,7 @@ def _parse_last_pos_n(val: str | None) -> list[int] | None:
 def run_python_engine(args: argparse.Namespace) -> None:
     import pandas as pd
 
-    from bcr_qc import perform_qc, split_db
+    from repseq.qc import perform_qc, split_db
 
     do_qc = parse_bool(args.qc)
     do_sp = parse_bool(args.sp)

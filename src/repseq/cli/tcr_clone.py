@@ -15,10 +15,10 @@ from typing import List
 
 import pandas as pd
 
-from tcr_clone import define_tcr_clone
-from bcr_utils import parse_bool
+from repseq.tcr_clone import define_tcr_clone
+from repseq.utils import parse_bool
 
-log = logging.getLogger("c2b2")
+log = logging.getLogger("repseq")
 
 
 VEC_LOCI_VDJ = {"TRB", "TRD"}

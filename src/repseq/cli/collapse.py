@@ -11,7 +11,7 @@ import argparse
 import logging
 from pathlib import Path
 
-log = logging.getLogger("c2b2")
+log = logging.getLogger("repseq")
 
 
 def _csv_to_list(v: str | None) -> list[str] | None:
@@ -47,7 +47,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def run_python_engine(args: argparse.Namespace) -> None:
     import pandas as pd
 
-    from bcr_collapse import collapse_duplicates, verify_collapse
+    from repseq.collapse import collapse_duplicates, verify_collapse
 
     path_work = Path(args.path_work)
     path_work.mkdir(parents=True, exist_ok=True)

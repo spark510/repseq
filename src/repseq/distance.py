@@ -13,7 +13,7 @@ from typing import Optional, Sequence
 import numpy as np
 import pandas as pd
 
-from bcr_utils import norm_hamming, pairwise_nearest
+from repseq.utils import norm_hamming, pairwise_nearest
 
 
 @dataclass

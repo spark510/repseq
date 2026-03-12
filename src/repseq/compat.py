@@ -16,22 +16,22 @@ All implementations have been moved to dedicated modules:
 from __future__ import annotations
 
 # Re-export constants and functions
-from bcr_utils import ACGT, norm_hamming as _norm_hamming, pairwise_nearest as _pairwise_nearest  # noqa: F401
-from bcr_partition_ops import partition_by_vjl  # noqa: F401
-from bcr_distance import (  # noqa: F401
+from repseq.utils import ACGT, norm_hamming as _norm_hamming, pairwise_nearest as _pairwise_nearest  # noqa: F401
+from repseq.partition import partition_by_vjl  # noqa: F401
+from repseq.distance import (  # noqa: F401
     dist_to_nearest_within,
     dist_to_nearest_between,
     estimate_threshold,
     DensityThreshold,
 )
-from bcr_mutation import calc_mutation_metrics, translate_sequence, CODON_TABLE  # noqa: F401
-from bcr_qc import perform_qc, split_db  # noqa: F401
-from bcr_tigger import genotype_v_call  # noqa: F401
-from bcr_collapse import collapse_duplicates, verify_collapse  # noqa: F401
-from bcr_germline import (  # noqa: F401
+from repseq.mutation import calc_mutation_metrics, translate_sequence, CODON_TABLE  # noqa: F401
+from repseq.qc import perform_qc, split_db  # noqa: F401
+from repseq.tigger import genotype_v_call  # noqa: F401
+from repseq.collapse import collapse_duplicates, verify_collapse  # noqa: F401
+from repseq.germline import (  # noqa: F401
     build_germline,
     build_clonal_germline,
     create_germlines,
     read_germline_fastas,
 )
-from bcr_makedb import make_db, read_fasta_dict  # noqa: F401
+from repseq.makedb import make_db, read_fasta_dict  # noqa: F401

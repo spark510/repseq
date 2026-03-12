@@ -15,9 +15,9 @@ from pathlib import Path
 
 import pandas as pd
 
-from bcr_germline import build_germline, read_germline_fastas
+from repseq.germline import build_germline, read_germline_fastas
 
-log = logging.getLogger("c2b2")
+log = logging.getLogger("repseq")
 
 # ---------------------------------------------------------------------------
 # FASTA reader
