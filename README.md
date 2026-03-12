@@ -10,27 +10,15 @@ pip install -e .
 
 This installs the `repseq` package and all `repseq-*` CLI commands.
 
-## Docker usage
+## Environment setup
 
-Build:
 ```bash
-docker build -t repseq .
+conda env create -f environment.yml
+conda activate repseq
+pip install -e .
 ```
 
-Run interactively:
-```bash
-docker run --rm -it -v "$(pwd):/workspace" repseq
-```
-
-Run annotation:
-```bash
-docker run --rm -it \
-  -v "$(pwd):/workspace" \
-  -v /path/to/data:/data \
-  -v /path/to/references:/refs \
-  repseq \
-  repseq-annotate [args...]
-```
+IgBLAST is installed via conda (`igblast` package).
 
 ## CLI commands
 
@@ -55,5 +43,4 @@ docker run --rm -it \
 
 ## Notes
 
-* Input data and references should be mounted from host paths when using Docker.
-* `repseq-annotate` requires IgBLAST/IMGT resources via CLI flags (`-J`, `-K`, `-L`).
+* `repseq-annotate` requires IgBLAST/IMGT germline reference paths via CLI flags (`-J`, `-K`, `-L`).
