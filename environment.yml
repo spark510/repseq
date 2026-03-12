@@ -1,4 +1,4 @@
-name: c2b2
+name: repseq
 channels:
   - conda-forge
   - bioconda

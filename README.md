@@ -1,52 +1,59 @@
-# Computational B Cell Biology (c2b2)
+# repseq — BCR/TCR Repertoire Sequencing Toolkit
 
-Code for performing day-to-day bioinformatics research at WUSTL
+Python toolkit for BCR/TCR repertoire sequencing analysis.
 
-Generally speaking,
-* `bcr_*` scripts deal with BCR processing or analysis
-* `cellranger_*` scripts help launch Cell Ranger runs
-* `vis_*` scripts contain functions for visualization
+## Installation
 
-Documentations are included in each script.
+```bash
+pip install -e .
+```
 
-The scripts here are designed to work with these [Docker containers](https://github.com/julianqz/wustl_docker/blob/main/README.md).
+This installs the `repseq` package and all `repseq-*` CLI commands.
 
-## Local Docker usage
+## Docker usage
 
 Build:
 ```bash
-docker build -t c2b2-bcr .
+docker build -t repseq .
 ```
 
 Run interactively:
 ```bash
-docker run --rm -it -v "$(pwd):/workspace" c2b2-bcr
+docker run --rm -it -v "$(pwd):/workspace" repseq
 ```
 
-Run `bcr_annotate.py` directly:
+Run annotation:
 ```bash
 docker run --rm -it \
   -v "$(pwd):/workspace" \
   -v /path/to/data:/data \
   -v /path/to/references:/refs \
-  c2b2-bcr \
-  ./run_bcr_annotate.sh [bcr_annotate.py args...]
+  repseq \
+  repseq-annotate [args...]
 ```
 
-Notes:
-* Keep input data and reference databases mounted from host paths (for example `/data`, `/refs`) rather than copying into the image.
-* `bcr_annotate.py` requires explicit paths for IgBLAST/IMGT resources via CLI flags (for example `-J`, `-K`, `-L`).
-* QC mode requires a helper R file path (`-Y`) that defines `perform_qc()` and `split_db()`.
+## CLI commands
 
-## Python circos plot
+| Command | Description |
+|---------|-------------|
+| `repseq-pipeline` | Run full BCR/TCR pipeline |
+| `repseq-annotate` | IgBLAST annotation + QC |
+| `repseq-tigger` | V-gene genotyping |
+| `repseq-partition` | VJL partitioning |
+| `repseq-dtn-calc` | Distance-to-nearest calculation |
+| `repseq-dtn-viz` | Distance-to-nearest visualization |
+| `repseq-infer-clone` | Clone inference |
+| `repseq-germlines` | Germline reconstruction |
+| `repseq-collapse` | Collapse duplicates |
+| `repseq-mutation` | Mutation analysis |
+| `repseq-clone-info` | Clone summary |
+| `repseq-tcr-clone` | TCR clone inference |
+| `repseq-circos` | Circos overlap plot |
+| `repseq-samplesheet` | Samplesheet converter |
+| `repseq-bulk-abseq` | Bulk AbSeq preprocessing |
+| `repseq-bulk-abseq-umi` | Bulk AbSeq UMI correction |
 
-`circos_plot.py` draws a circos-style overlap chart directly in Python (`pycirclize`).
+## Notes
 
-Example:
-```bash
-python circos_plot.py \
-  -i circos_test_data.csv \
-  -o circos_from_python.png \
-  --clone-col clone_id \
-  --sector-col compartment
-```
+* Input data and references should be mounted from host paths when using Docker.
+* `repseq-annotate` requires IgBLAST/IMGT resources via CLI flags (`-J`, `-K`, `-L`).

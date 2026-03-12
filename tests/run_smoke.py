@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end smoke test for the c2b2 BCR pipeline.
+"""End-to-end smoke test for the repseq BCR pipeline.
 
 This test validates each pipeline step using synthetic or pre-annotated data.
 Steps that require IgBLAST (annotate) are skipped unless --with-igblast is set.
@@ -86,7 +86,7 @@ def make_synthetic_db(n: int = 60) -> pd.DataFrame:
 
 def test_qc(df: pd.DataFrame) -> pd.DataFrame:
     _banner("Step: QC")
-    from bcr_qc import perform_qc, split_db
+    from repseq.qc import perform_qc, split_db
 
     passed, failed = perform_qc(
         df,
@@ -116,7 +116,7 @@ def test_qc(df: pd.DataFrame) -> pd.DataFrame:
 
 def test_tigger(df: pd.DataFrame) -> pd.DataFrame:
     _banner("Step: Tigger genotyping")
-    from bcr_tigger import genotype_v_call
+    from repseq.tigger import genotype_v_call
 
     result = genotype_v_call(df, col_v="v_call")
     if "v_call_genotyped" not in result.columns:
@@ -128,7 +128,7 @@ def test_tigger(df: pd.DataFrame) -> pd.DataFrame:
 
 def test_partition(df: pd.DataFrame) -> pd.DataFrame:
     _banner("Step: Partition by VJL")
-    from bcr_partition_ops import partition_by_vjl
+    from repseq.partition import partition_by_vjl
 
     result = partition_by_vjl(df, col_v="v_call_genotyped", col_j="j_call", col_seq="junction")
     if "vjl_group" not in result.columns:
@@ -140,7 +140,7 @@ def test_partition(df: pd.DataFrame) -> pd.DataFrame:
 
 def test_dtn_calc(df: pd.DataFrame) -> pd.DataFrame:
     _banner("Step: Distance-to-nearest (within)")
-    from bcr_distance import dist_to_nearest_within, estimate_threshold
+    from repseq.distance import dist_to_nearest_within, estimate_threshold
 
     result = dist_to_nearest_within(df, col_seq="junction", col_group="vjl_group")
     if "dist_nearest" not in result.columns:
@@ -157,7 +157,7 @@ def test_dtn_calc(df: pd.DataFrame) -> pd.DataFrame:
 
 def test_clone_inference(df: pd.DataFrame) -> pd.DataFrame:
     _banner("Step: Clone inference")
-    from bcr_native_clone import define_clone_db
+    from repseq.clone import define_clone_db
 
     clone_result = define_clone_db(
         df,
@@ -179,7 +179,7 @@ def test_clone_inference(df: pd.DataFrame) -> pd.DataFrame:
 
 def test_collapse(df: pd.DataFrame) -> pd.DataFrame:
     _banner("Step: Collapse duplicates")
-    from bcr_collapse import collapse_duplicates, verify_collapse
+    from repseq.collapse import collapse_duplicates, verify_collapse
 
     result = collapse_duplicates(
         df,
@@ -197,7 +197,7 @@ def test_collapse(df: pd.DataFrame) -> pd.DataFrame:
 
 def test_mutation(df: pd.DataFrame) -> None:
     _banner("Step: Mutation analysis")
-    from bcr_mutation import calc_mutation_metrics
+    from repseq.mutation import calc_mutation_metrics
 
     results = []
     for _, row in df.iterrows():
@@ -217,7 +217,7 @@ def test_mutation(df: pd.DataFrame) -> None:
 
 def test_clone_info(df: pd.DataFrame) -> None:
     _banner("Step: Clone info summary")
-    from bcr_clone_info import summarize_clone
+    from repseq.clone_info import summarize_clone
 
     result = summarize_clone(df, col_clone="clone_id", col_vec=["v_call", "sample_id"])
     if "clone_size" not in result.columns:
@@ -227,7 +227,7 @@ def test_clone_info(df: pd.DataFrame) -> None:
 
 def test_tcr_clone() -> None:
     _banner("Step: TCR clone inference")
-    from tcr_clone import define_tcr_clone
+    from repseq.tcr_clone import define_tcr_clone
 
     df = pd.DataFrame({
         "v_call": ["TRBV5-1*01", "TRBV5-1*01", "TRAV1-1*01", "TRBV20-1*01"],
@@ -246,7 +246,7 @@ def main():
     parser.add_argument("--with-igblast", action="store_true", help="Run full pipeline including IgBLAST annotation")
     args = parser.parse_args()
 
-    print("c2b2 Pipeline Smoke Test")
+    print("repseq Pipeline Smoke Test")
     print(f"Repo root: {REPO_ROOT}")
 
     # Create synthetic data

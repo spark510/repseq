@@ -1,4 +1,4 @@
-# c2b2 BCR Pipeline Configuration
+# repseq BCR Pipeline Configuration
 # Copy this file and edit paths for your system.
 #
 # Usage (with samplesheet - recommended):
@@ -56,7 +56,7 @@ dataset_root: "~/bcr_2024/wu_practice"
 #   cs_keep: false
 
 # --- Conda environment ---
-conda_env: "c2b2"                    # set to "" to run without conda
+conda_env: "repseq"                   # set to "" to run without conda
 
 # --- IgBLAST setup ---
 # Directory containing the IgBLAST installation (bin/, internal_data/, etc.)
