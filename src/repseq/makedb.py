@@ -202,6 +202,7 @@ def _parse_igblast_fmt7_blocks(handle) -> list[dict]:
         if section == "junction":
             parts = line.split("\t")
             if len(parts) >= 5:
+                # IGH: V end, VD junction, D region, DJ junction, J start
                 vend_seq = parts[0]
                 vd_junc = parts[1]
                 d_region = parts[2]
@@ -212,8 +213,19 @@ def _parse_igblast_fmt7_blocks(handle) -> list[dict]:
                     "d_region": d_region, "dj_junction": dj_junc,
                     "j_start": jstart_seq,
                 }
-                # Approximate junction sequence
-                junc_parts = [p for p in [vend_seq, vd_junc, d_region, dj_junc, jstart_seq] if p.strip()]
+                junc_parts = [p for p in [vend_seq, vd_junc, d_region, dj_junc, jstart_seq] if p.strip() and p.strip() != "N/A"]
+                current["junction"] = "".join(junc_parts)
+            elif len(parts) >= 3:
+                # IGK/IGL: V end, VJ junction, J start
+                vend_seq = parts[0]
+                vj_junc = parts[1]
+                jstart_seq = parts[2]
+                current["junction_detail"] = {
+                    "v_end": vend_seq, "vd_junction": vj_junc,
+                    "d_region": "", "dj_junction": "",
+                    "j_start": jstart_seq,
+                }
+                junc_parts = [p for p in [vend_seq, vj_junc, jstart_seq] if p.strip() and p.strip() != "N/A"]
                 current["junction"] = "".join(junc_parts)
             section = None
             continue
@@ -228,29 +240,33 @@ def _parse_igblast_fmt7_blocks(handle) -> list[dict]:
             continue
 
         # Parse hit table
+        # IgBLAST format 7 with "std qseq sseq btop":
+        #   0:chain_type  1:query_id  2:subject  3:pident  4:length  5:mismatch
+        #   6:gapopen  7:gaps  8:qstart  9:qend  10:sstart  11:send
+        #   12:evalue  13:bitscore  14:qseq  15:sseq  16:btop
         if section == "hit_table":
             parts = line.split("\t")
-            if len(parts) >= 12:
+            if len(parts) >= 13:
                 hit = {
                     "segment": parts[0].strip(),
-                    "subject": parts[1].strip(),
-                    "identity": _safe_float(parts[2]),
-                    "align_len": _safe_int(parts[3]),
-                    "mismatches": _safe_int(parts[4]),
-                    "q_start": _safe_int(parts[7]),
-                    "q_end": _safe_int(parts[8]),
-                    "s_start": _safe_int(parts[9]),
-                    "s_end": _safe_int(parts[10]),
-                    "evalue": parts[11].strip(),
+                    "subject": parts[2].strip(),
+                    "identity": _safe_float(parts[3]),
+                    "align_len": _safe_int(parts[4]),
+                    "mismatches": _safe_int(parts[5]),
+                    "q_start": _safe_int(parts[8]),
+                    "q_end": _safe_int(parts[9]),
+                    "s_start": _safe_int(parts[10]),
+                    "s_end": _safe_int(parts[11]),
+                    "evalue": parts[12].strip(),
                 }
-                if len(parts) > 12:
-                    hit["bit_score"] = parts[12].strip()
                 if len(parts) > 13:
-                    hit["qseq"] = parts[13].strip()
+                    hit["bit_score"] = parts[13].strip()
                 if len(parts) > 14:
-                    hit["sseq"] = parts[14].strip()
+                    hit["qseq"] = parts[14].strip()
                 if len(parts) > 15:
-                    hit["btop"] = parts[15].strip()
+                    hit["sseq"] = parts[15].strip()
+                if len(parts) > 16:
+                    hit["btop"] = parts[16].strip()
                 current["hits"].append(hit)
             continue
 
@@ -396,17 +412,13 @@ def _fmt7_record_to_airr(
 def _parse_igblast_airr(airr_path: str | Path, seq_dict: dict[str, str]) -> list[dict]:
     """Read IgBLAST AIRR format 19 output and enrich with FASTA sequences."""
     df = pd.read_csv(airr_path, sep="\t", dtype=str, keep_default_na=False)
-    records = []
-    for _, row in df.iterrows():
-        rec = row.to_dict()
-        seq_id = rec.get("sequence_id", "")
-        # Add original sequence from FASTA if missing
-        if not rec.get("sequence") or rec["sequence"] in ("", "nan"):
-            orig = _lookup_seq(seq_dict, seq_id)
-            if orig:
-                rec["sequence"] = orig
-        records.append(rec)
-    return records
+    # Fill missing sequences from FASTA dict in bulk
+    needs_seq = df["sequence"].isin({"", "nan"}) | df["sequence"].isna()
+    if needs_seq.any():
+        df.loc[needs_seq, "sequence"] = df.loc[needs_seq, "sequence_id"].map(
+            lambda sid: _lookup_seq(seq_dict, sid) or ""
+        )
+    return df.to_dict("records")
 
 
 # ---------------------------------------------------------------------------

@@ -987,9 +987,9 @@ CATGT\tCCAGA\tGTATAGCAGTGG\tCTTT\tTGGGG
 
 # Hit table (the first field indicates the V, D, J, or C hit)
 # Fields: query acc., subject acc., % identity, alignment length, mismatches, gap openings, gaps, q. start, q. end, s. start, s. end, evalue, bit score, query seq, subject seq, BTOP
-V\tIGHV1-69*01\t98.28\t290\t5\t0\t0\t1\t290\t1\t290\t2e-140\t500\tCAGGTTCAG\tCAGGTTCAG\t290
-D\tIGHD3-10*01\t100.00\t12\t0\t0\t0\t295\t306\t7\t18\t4e-04\t30\tGTATAGCAGTGG\tGTATAGCAGTGG\t12
-J\tIGHJ6*01\t100.00\t20\t0\t0\t0\t315\t334\t44\t63\t3e-05\t40\tTGGGGGGGGGGGGGGGGGGG\tTGGGGGGGGGGGGGGGGGGG\t20
+V\tseq001\tIGHV1-69*01\t98.28\t290\t5\t0\t0\t1\t290\t1\t290\t2e-140\t500\tCAGGTTCAG\tCAGGTTCAG\t290
+D\tseq001\tIGHD3-10*01\t100.00\t12\t0\t0\t0\t295\t306\t7\t18\t4e-04\t30\tGTATAGCAGTGG\tGTATAGCAGTGG\t12
+J\tseq001\tIGHJ6*01\t100.00\t20\t0\t0\t0\t315\t334\t44\t63\t3e-05\t40\tTGGGGGGGGGGGGGGGGGGG\tTGGGGGGGGGGGGGGGGGGG\t20
 
 Total queries = 1
 """

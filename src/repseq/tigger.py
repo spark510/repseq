@@ -40,6 +40,10 @@ def genotype_v_call(df: pd.DataFrame, col_v: str = "v_call") -> pd.DataFrame:
     global_consensus = global_counts.index[0] if not global_counts.empty else np.nan
 
     # Fill genotyped column
+    if len(out) == 0:
+        out["v_call_genotyped"] = pd.Series(dtype=object)
+        return out
+
     def _genotype(row):
         v = row[col_v]
         if pd.isna(v) or str(v).strip() in ("", "None", "nan"):

@@ -109,6 +109,8 @@ class WorkflowConfig:
     imgt_j: str = "imgt_no_dup_hs_IG_J_202518-3"
     heavy_segment_limits: str = "19,312"
     clone_threshold: str = "0.15"
+    clone_engine: str = "scipy"        # scipy or mmseqs2
+    presto_cleanup: bool = True        # auto-remove intermediate files after pipeline
     nproc: int = 4
     species: str = "Homo_sapiens"
     locus: str = "IG"
@@ -130,11 +132,28 @@ class WorkflowConfig:
     col_distinct: str = "sample_id,prcons"
     input_type: str = "fasta"  # fasta, fastq, or 10x
     samplesheet: str | None = None  # path to airrflow-style samplesheet CSV
+    run_igblast: bool = False  # run igblastn before MakeDb (set True for fresh FASTA input)
+    annotate_c: bool = True   # annotate C-region (requires c_region_db)
+    qc_col_na: str = "PRCONS, CREGION, germline_alignment, cdr3, productive"
     # Preprocessing (only used when input_type=fastq)
     preprocess: dict | None = None
 
-    def repo_root(self) -> Path:
-        return Path(__file__).resolve().parent
+    # --- internal path for resolving relative references ---
+    _config_dir: Path | None = None  # directory of the YAML config file
+
+    def package_root(self) -> Path:
+        """Root of the repseq package installation (src/repseq/cli -> 3 levels up)."""
+        return Path(__file__).resolve().parent.parent.parent.parent
+
+    def _resolve(self, p: str | Path) -> Path:
+        """Resolve a path: absolute stays absolute, relative resolved from config dir,
+        ${REPSEQ_ROOT} expands to package root."""
+        s = str(p)
+        s = s.replace("${REPSEQ_ROOT}", str(self.package_root()))
+        result = Path(s).expanduser()
+        if not result.is_absolute() and self._config_dir:
+            result = (self._config_dir / result).resolve()
+        return result
 
     def run_root(self) -> Path:
         return self.dataset_root / self.run_id
@@ -146,7 +165,7 @@ class WorkflowConfig:
         return self.run_root() / "data"
 
     def imgt_root(self) -> Path:
-        return (
+        imgt_dir = (
             self.dataset_root
             / "ref_germline"
             / "imgt_select"
@@ -154,6 +173,19 @@ class WorkflowConfig:
             / self.species
             / self.locus
         )
+        # Resolve 'latest' symlink for logging purposes
+        if self.imgt_release == "latest" and imgt_dir.exists():
+            resolved = imgt_dir.resolve()
+            # Extract actual release name from resolved path
+            parts = resolved.parts
+            try:
+                idx = parts.index("imgt_select")
+                actual = parts[idx + 1]
+                if actual != "latest":
+                    log.info("imgt_release 'latest' resolved to %s", actual)
+            except (ValueError, IndexError):
+                pass
+        return imgt_dir
 
     def igblast_root(self) -> Path:
         return self.dataset_root / self.igblast_dirname
@@ -163,10 +195,17 @@ class WorkflowConfig:
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> "WorkflowConfig":
-        """Load config from a YAML file. Missing keys use defaults."""
+        """Load config from a YAML file. Missing keys use defaults.
+
+        Paths in the config can use:
+        - Absolute paths: /home/user/data
+        - Relative paths: resolved from the config file's directory
+        - ${REPSEQ_ROOT}: expands to the repseq package installation root
+        """
         if yaml is None:
             raise ImportError("PyYAML is required to load config files: pip install pyyaml")
-        with open(path) as fh:
+        config_path = Path(path).resolve()
+        with open(config_path) as fh:
             data = yaml.safe_load(fh) or {}
         # Normalize dataset_root to Path
         if "dataset_root" in data:
@@ -177,7 +216,9 @@ class WorkflowConfig:
         if unknown:
             log.warning("Unknown keys in config YAML (typo?): %s", ", ".join(sorted(unknown)))
         filtered = {k: v for k, v in data.items() if k in known}
-        return cls(**filtered)
+        obj = cls(**filtered)
+        obj._config_dir = config_path.parent
+        return obj
 
 
 # ---------------------------------------------------------------------------
@@ -238,6 +279,7 @@ class BCRWorkflow:
             ("tigger", "tigger", False),
             ("_bridge_tigger_to_partition", "_bridge_tigger_to_partition", True),
             ("partition", "partition", False),
+            ("_bridge_partition_to_dtn", "_bridge_partition_to_dtn", True),
             ("dtn_calc", "dtn_calc", False),
             ("_bridge_dtn_to_downstream", "_bridge_dtn_to_downstream", True),
             ("dtn_visualize", "dtn_visualize", False),
@@ -272,6 +314,11 @@ class BCRWorkflow:
                 log.info("[stop-after] Stopping after '%s'", stop_after)
                 break
 
+        # Auto-cleanup pRESTO intermediate files after full pipeline
+        if not dry_run and c.input_type == "fastq" and not stop_after:
+            if getattr(c, "presto_cleanup", True):
+                self._presto_cleanup()
+
     # -----------------------------------------------------------------------
     # Samplesheet → initial annotate CSV
     # -----------------------------------------------------------------------
@@ -293,11 +340,12 @@ class BCRWorkflow:
                 sample_id = row["sample_id"]
                 single_cell = row.get("single_cell", "FALSE").upper() in ("TRUE", "T", "1")
                 if c.input_type == "fastq":
-                    # After preprocessing, FASTA will be at a known location
-                    fasta_path = (
-                        c.data_dir() / "preprocess" / sample_id
-                        / f"{sample_id}_collapse-unique.fasta"
-                    )
+                    # After pRESTO preprocessing, FASTA is at data/presto/{sample_id}/
+                    presto_dir = c.data_dir() / "presto" / sample_id
+                    fasta_atleast2 = presto_dir / f"{sample_id}-final_collapse-unique_atleast-2.fasta"
+                    fasta_unique = presto_dir / f"{sample_id}-final_collapse-unique.fasta"
+                    # Prefer atleast-2; fall back to unique
+                    fasta_path = fasta_atleast2 if fasta_atleast2.exists() else fasta_unique
                     writer.writerow([sample_id, str(fasta_path), c.run_type, ""])
                 elif c.input_type == "10x":
                     fn = row.get("filename", "")
@@ -383,6 +431,22 @@ class BCRWorkflow:
 
         self._write_step_csv(
             f"bcr_input_partition_{c.run_id}_{c.run_type}.csv", rows, "tigger"
+        )
+
+    def _bridge_partition_to_dtn(self) -> None:
+        """After partition: generate dtn_calc input CSV pointing to partition outputs."""
+        c = self.config
+        partition_dir = c.data_dir() / "partition"
+        out_suffix = "_groupByHonly"
+        rows = []
+        for sample_id in self._get_sample_ids():
+            heavy = partition_dir / f"dtn{out_suffix}_{sample_id}.tsv"
+            if heavy.exists():
+                rows.append({"subj": sample_id, "path_db_heavy": str(heavy)})
+            else:
+                log.warning("  no partition output found for %s", sample_id)
+        self._write_step_csv(
+            f"bcr_input_dtn_{c.run_id}_{c.run_type}.csv", rows, "partition"
         )
 
     def _bridge_dtn_to_downstream(self) -> None:
@@ -562,6 +626,26 @@ class BCRWorkflow:
 
 
     # -----------------------------------------------------------------------
+    # Cleanup
+    # -----------------------------------------------------------------------
+
+    def _presto_cleanup(self) -> None:
+        """Log pRESTO intermediate file counts and remove them."""
+        c = self.config
+        presto_dir = c.data_dir() / "presto"
+        if not presto_dir.is_dir():
+            return
+        log.info("[cleanup] Summarizing and cleaning pRESTO intermediates")
+        cmd = [
+            sys.executable, "-m", "repseq.cli.presto_cleanup",
+            str(presto_dir), "--clean",
+        ]
+        try:
+            self._run_cmd(cmd, dry_run=False)
+        except Exception as e:
+            log.warning("[cleanup] pRESTO cleanup failed: %s", e)
+
+    # -----------------------------------------------------------------------
     # Steps
     # -----------------------------------------------------------------------
 
@@ -569,10 +653,7 @@ class BCRWorkflow:
         """Run pRESTo preprocessing (FASTQ → FASTA). Only for input_type=fastq."""
         c = self.config
         pp = c.preprocess or {}
-        required_keys = [
-            "script_phix_removal", "script_presto", "script_fastq2fasta",
-            "script_clean", "primer_r1", "primer_r2", "path_ic", "ref_v",
-        ]
+        required_keys = ["primer_r1", "primer_r2", "path_ic", "ref_v"]
         missing = [k for k in required_keys if k not in pp]
         if missing:
             raise ValueError(
@@ -587,18 +668,21 @@ class BCRWorkflow:
             "-A", str(pp.get("run_phix_removal", "false")),
             "-P", "false",
             "-B", "true",
-            "-C", str(Path(pp["script_phix_removal"]).expanduser()),
-            "-D", str(Path(pp["script_presto"]).expanduser()),
-            "-E", str(Path(pp["script_fastq2fasta"]).expanduser()),
-            "-F", str(Path(pp["script_clean"]).expanduser()),
-            "-G", str(Path(pp.get("ref_phix", "")).expanduser()) if pp.get("ref_phix") else "",
-            "-H", str(Path(pp["primer_r1"]).expanduser()),
-            "-I", str(Path(pp["primer_r2"]).expanduser()),
-            "-K", str(Path(pp["path_ic"]).expanduser()),
-            "-L", str(Path(pp["ref_v"]).expanduser()),
+            "-H", str(c._resolve(pp["primer_r1"])),
+            "-I", str(c._resolve(pp["primer_r2"])),
+            "-K", str(c._resolve(pp["path_ic"])),
+            "-L", str(c._resolve(pp["ref_v"])),
             "-M", pp.get("coord", "illumina"),
             "-N", str(pp.get("cs_keep", "false")),
         ]
+        if pp.get("script_phix_removal"):
+            cmd += ["-C", str(c._resolve(pp["script_phix_removal"]))]
+        if pp.get("script_fastq2fasta"):
+            cmd += ["-E", str(c._resolve(pp["script_fastq2fasta"]))]
+        if pp.get("ref_phix"):
+            cmd += ["-G", str(c._resolve(pp["ref_phix"]))]
+        if c.samplesheet:
+            cmd += ["--samplesheet", str(c._resolve(c.samplesheet))]
         self._run_cmd(cmd, dry_run=dry_run)
 
     def annotate(self, *, dry_run: bool = False) -> None:
@@ -610,7 +694,7 @@ class BCRWorkflow:
             "-C", "igblast",
             "-D", str(c.dataset_root),
             "-E", str(c.nproc),
-            "-F", "false",
+            "-F", "true" if c.run_igblast else "false",
             "-G", "true",
             "-H", "true",
             "-I", "true",
@@ -622,7 +706,7 @@ class BCRWorkflow:
             "-O", c.imgt_v,
             "-P", c.imgt_d,
             "-Q", c.imgt_j,
-            "-r", "true",
+            "-r", "true" if c.annotate_c else "false",
             "-s", c.c_region_db,
             "-R", "blast",
             "-T", "false",
@@ -645,7 +729,7 @@ class BCRWorkflow:
             "-d", "4",
             "-e", "false",
             "-f", "germline_alignment",
-            "-g", "PRCONS, CREGION, germline_alignment, cdr3, productive",
+            "-g", c.qc_col_na,
             "-i", "cdr3",
             "-j", "locus",
             "-k", "NA",
@@ -700,7 +784,7 @@ class BCRWorkflow:
             "--calcWithin", "TRUE",
             "--colV", c.col_v_genotyped,
             "--pathCSV",
-            str(c.aux_dir() / f"bcr_input_partition_{c.run_id}_{c.run_type}.csv"),
+            str(c.aux_dir() / f"bcr_input_dtn_{c.run_id}_{c.run_type}.csv"),
             "--pathWork", str(dtn_dir) + "/",
         ]
         self._run_cmd(cmd, dry_run=dry_run)
@@ -736,6 +820,8 @@ class BCRWorkflow:
             "--threshold", c.clone_threshold,
             "--parallel", "TRUE",
             "--nproc", str(c.nproc),
+            "--createGermlinesCSV", "TRUE",
+            "--engine", getattr(c, "clone_engine", "scipy"),
         ]
         self._run_cmd(cmd, dry_run=dry_run)
 

@@ -208,3 +208,11 @@ __marimo__/
 
 # Claude Code
 .claude/
+
+# repseq data (large, generated)
+imgtdb_base/
+output/
+protocols/
+samplesheet.csv
+pipeline_config_test.yml
+scripts/total_command.txt

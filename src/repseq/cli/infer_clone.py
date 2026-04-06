@@ -23,11 +23,15 @@ log = logging.getLogger("repseq")
 
 def _parse_threshold_map(threshold: str, subjects: List[str]) -> dict[str, float]:
     parts = [p.strip() for p in str(threshold).split(",") if p.strip()]
-    if len(parts) != len(subjects):
+    if len(parts) == 1:
+        # Broadcast single value to all subjects
+        vals = [float(parts[0])] * len(subjects)
+    elif len(parts) != len(subjects):
         raise ValueError(
             f"threshold count mismatch: got {len(parts)} value(s) for {len(subjects)} subject(s)"
         )
-    vals = [float(p) for p in parts]
+    else:
+        vals = [float(p) for p in parts]
     if any((v < 0 or v > 1) for v in vals):
         raise ValueError("all threshold values must be in [0, 1]")
     return dict(zip(subjects, vals))
@@ -58,6 +62,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         dest="create_germlines_csv",
         default="TRUE",
         help="Boolean (TRUE/FALSE). Defaults to TRUE.",
+    )
+    parser.add_argument(
+        "--engine",
+        default="scipy",
+        choices=["scipy", "mmseqs2"],
+        help="Clustering engine: scipy (default) or mmseqs2.",
     )
     return parser.parse_args(argv)
 
@@ -122,6 +132,7 @@ def main(argv: list[str] | None = None) -> None:
             linkage=args.linkage,
             parallel=parallel,
             nproc=args.nproc,
+            engine=args.engine,
         )
 
         if infer.db_clust is not None:

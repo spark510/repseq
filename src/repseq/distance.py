@@ -74,15 +74,15 @@ def dist_to_nearest_between(
         arr = np.array([list(s[:seq_len]) for s in seqs], dtype="<U1")
         subj_arr = np.array(subj)
 
-        for i, idx_i in enumerate(grp_idx):
-            # Mask: different subject
+        # Bulk compute cross-subject nearest distances
+        cross_vals = np.full(n_grp, np.nan, dtype=np.float64)
+        for i in range(n_grp):
             diff_subj = subj_arr != subj_arr[i]
             if not diff_subj.any():
                 continue
-            # Vectorized normalized hamming: compare seq i against all others
             diffs = (arr[diff_subj] != arr[i]).sum(axis=1) / seq_len
-            best = float(diffs.min())
-            out.at[idx_i, "cross_dist_nearest"] = best
+            cross_vals[i] = float(diffs.min())
+        out.loc[grp_idx, "cross_dist_nearest"] = cross_vals
 
     return out
 

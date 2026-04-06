@@ -64,20 +64,51 @@ def _inspect_chain_consistency(vg, dg, jg, cg, chain_type="IG", separator=",") -
 
 def check_valid_vj(df: pd.DataFrame, col_v: str, col_j: str, chain_type: str = "IG") -> pd.Series:
     """Check that V and J calls start with the expected chain type prefix (IG or TR)."""
-    def _is_valid(s, ct):
-        if pd.isna(s):
-            return False
-        s = str(s).upper()
-        return bool(re.match(rf"^{ct}", s)) or bool(re.search(rf"\s{ct}", s))
-
-    valid_v = df[col_v].apply(lambda x: _is_valid(x, chain_type)) if col_v in df.columns else pd.Series(True, index=df.index)
-    valid_j = df[col_j].apply(lambda x: _is_valid(x, chain_type)) if col_j in df.columns else pd.Series(True, index=df.index)
+    pat = rf"(?:^|\s){chain_type}"
+    if col_v in df.columns:
+        valid_v = df[col_v].astype(str).str.upper().str.contains(pat, regex=True, na=False)
+    else:
+        valid_v = pd.Series(True, index=df.index)
+    if col_j in df.columns:
+        valid_j = df[col_j].astype(str).str.upper().str.contains(pat, regex=True, na=False)
+    else:
+        valid_j = pd.Series(True, index=df.index)
     return valid_v & valid_j
 
 
 def check_chain_consistency(df: pd.DataFrame, col_v: str, col_d: str, col_j: str,
                             col_c: Optional[str] = None, chain_type: str = "IG") -> pd.Series:
     """Check that V/D/J/C calls all share the same chain prefix per row."""
+    # Fast path for IG: vectorized prefix extraction + comparison
+    if chain_type == "IG":
+        pat = r"([IT][GR][HKLABGD])"
+        gene_cols = [col_v, col_d, col_j]
+        if col_c:
+            gene_cols.append(col_c)
+
+        all_prefixes = []
+        for c in gene_cols:
+            if c not in df.columns:
+                continue
+            s = df[c].astype(str).str.upper().str.strip()
+            # Extract first chain prefix
+            prefix = s.str.extract(pat, expand=False).str[:3]
+            # Mark empty/NA as NaN (skip in comparison)
+            skip = s.isin({"", "NA", "NONE", "NAN"}) | df[c].isna()
+            prefix = prefix.where(~skip)
+            all_prefixes.append(prefix)
+
+        if not all_prefixes:
+            return pd.Series(True, index=df.index)
+
+        # All non-null prefixes must be equal
+        stacked = pd.concat(all_prefixes, axis=1)
+        def _all_same(row):
+            vals = row.dropna().unique()
+            return len(vals) <= 1
+        return stacked.apply(_all_same, axis=1)
+
+    # TCR path: keep row-wise for TRAV/DV complexity
     def _row_consistent(row):
         cols = [col_v, col_d, col_j]
         if col_c:
@@ -90,8 +121,7 @@ def check_chain_consistency(df: pd.DataFrame, col_v: str, col_d: str, col_j: str
                 genes.append(None)
 
         vg = genes[0]
-        # Handle TRAV/DV for TCR
-        if chain_type == "TR" and vg and not pd.isna(vg):
+        if vg and not pd.isna(vg):
             vg_str = str(vg).upper()
             parts = vg_str.split(",")
             has_av_dv = any(_detect_tr_av_dv(p.strip()) for p in parts)
@@ -107,11 +137,9 @@ def check_chain_consistency(df: pd.DataFrame, col_v: str, col_d: str, col_j: str
                         dv_parts.append(dv)
                     else:
                         other_parts.append(p)
-                # Try AV combination
                 vg_av = ",".join(av_parts + other_parts)
                 if _inspect_chain_consistency(vg_av, genes[1], genes[2], genes[3] if len(genes) > 3 else None, chain_type):
                     return True
-                # Try DV combination
                 vg_dv = ",".join(dv_parts + other_parts)
                 return _inspect_chain_consistency(vg_dv, genes[1], genes[2], genes[3] if len(genes) > 3 else None, chain_type)
 
@@ -186,26 +214,36 @@ def check_nonatgc(df: pd.DataFrame, col_obsv: str, col_germ: Optional[str] = Non
         germ_raw = df[col_germ].astype(str).str.strip().str.upper()
         skip = df[col_germ].isna() | (germ_raw == "") | (germ_raw == "NONE") | (germ_raw == "NAN")
 
-    def _count_nonatgc(row):
-        obsv = str(row.get(col_obsv, "")).upper()
+    obsv_s = df[col_obsv].astype(str).str.upper()
+    if last_pos is not None:
+        obsv_s = obsv_s.str[:last_pos]
+
+    if col_germ and col_germ in df.columns:
+        germ_s = df[col_germ].astype(str).str.upper()
         if last_pos is not None:
-            obsv = obsv[:last_pos]
-        if col_germ and col_germ in row.index:
-            germ = str(row.get(col_germ, "")).upper()
-            if last_pos is not None:
-                germ = germ[:last_pos]
+            germ_s = germ_s.str[:last_pos]
+        # Vectorized: count non-ATGC at positions where germline is ATGC
+        # Fall back to row-wise for the position-dependent comparison
+        def _count_nonatgc_row(obsv, germ):
             length = min(len(obsv), len(germ))
-            count = sum(1 for i in range(length) if germ[i] in ACGT and obsv[i] not in ACGT)
-            denom = length
-        else:
-            count = sum(1 for ch in obsv if ch not in ACGT)
-            denom = len(obsv)
+            return sum(1 for i in range(length) if germ[i] in ACGT and obsv[i] not in ACGT)
+        counts = pd.Series(
+            [_count_nonatgc_row(o, g) for o, g in zip(obsv_s, germ_s)],
+            index=df.index, dtype=float,
+        )
+        if as_perc:
+            denoms = pd.Series(
+                [min(len(o), len(g)) for o, g in zip(obsv_s, germ_s)],
+                index=df.index, dtype=float,
+            ).replace(0, np.nan)
+            counts = counts / denoms * 100
+    else:
+        # Simple: count non-ATGC characters
+        counts = obsv_s.str.len() - obsv_s.str.count(r"[ATGC]")
+        if as_perc:
+            denoms = obsv_s.str.len().replace(0, np.nan)
+            counts = counts / denoms * 100
 
-        if as_perc and denom > 0:
-            return count / denom * 100
-        return count
-
-    counts = df.apply(_count_nonatgc, axis=1)
     return (counts <= max_val) | skip
 
 
@@ -237,18 +275,17 @@ def check_locus(df: pd.DataFrame, col_v: str, col_locus: str) -> pd.Series:
     if col_v not in df.columns or col_locus not in df.columns:
         return pd.Series(True, index=df.index)
 
-    def _match(row):
-        v = str(row.get(col_v, "")).upper().strip()
-        loc = str(row.get(col_locus, "")).upper().strip()
-        if not v or not loc or v in ("NA", "NONE", "NAN") or loc in ("NA", "NONE", "NAN"):
-            return True  # skip
-        # Extract first 3 chars of V call (IGH, IGK, etc.)
-        m = re.search(r"[IT][GR][HKLABGD]", v)
-        if not m:
-            return True
-        return m.group()[:3] == loc[:3]
+    v_upper = df[col_v].astype(str).str.upper().str.strip()
+    loc_upper = df[col_locus].astype(str).str.upper().str.strip()
 
-    return df.apply(_match, axis=1)
+    # Extract 3-char chain prefix from V call
+    v_prefix = v_upper.str.extract(r"([IT][GR][HKLABGD])", expand=False).str[:3]
+    loc_prefix = loc_upper.str[:3]
+
+    # Skip rows with empty/NA values
+    skip = v_upper.isin({"", "NA", "NONE", "NAN"}) | loc_upper.isin({"", "NA", "NONE", "NAN"}) | v_prefix.isna()
+
+    return (v_prefix == loc_prefix) | skip
 
 
 def perform_qc(
@@ -341,11 +378,9 @@ def split_db(
     if use_locus and col_locus and col_locus in df.columns:
         chain_col = df[col_locus].astype(str).str.upper().str.strip()
     elif col_v in df.columns:
-        def _get_chain(v):
-            v = str(v).upper().strip()
-            m = re.search(r"[IT][GR][HKLABGD]", v)
-            return m.group()[:3] if m else ""
-        chain_col = df[col_v].apply(_get_chain)
+        chain_col = df[col_v].astype(str).str.upper().str.strip().str.extract(
+            r"([IT][GR][HKLABGD])", expand=False
+        ).str[:3].fillna("")
     else:
         out["all_pr"] = df[is_prod].copy()
         out["all_npr"] = df[~is_prod].copy()

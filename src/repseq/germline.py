@@ -330,19 +330,33 @@ def create_germlines(
                     df.loc[idxs, "germline_j_call"] = genes.get("j", "")
                 pass_mask.loc[idxs] = True
     else:
-        # Per-record
+        # Per-record — collect results in bulk, then assign
+        germ_results = {col: {} for col in germ_col_map.values()}
+        gene_results = {"germline_v_call": {}, "germline_d_call": {}, "germline_j_call": {}}
+        pass_idxs = []
         for idx, row in df.iterrows():
             germlines, genes = build_germline(
                 row, references, seq_field, v_field, d_field, j_field
             )
             if germlines is not None:
                 for gtype, col in germ_col_map.items():
-                    df.at[idx, col] = germlines[gtype]
+                    germ_results[col][idx] = germlines[gtype]
                 if cloned and genes:
-                    df.at[idx, "germline_v_call"] = genes.get("v", "")
-                    df.at[idx, "germline_d_call"] = genes.get("d", "")
-                    df.at[idx, "germline_j_call"] = genes.get("j", "")
-                pass_mask.at[idx] = True
+                    gene_results["germline_v_call"][idx] = genes.get("v", "")
+                    gene_results["germline_d_call"][idx] = genes.get("d", "")
+                    gene_results["germline_j_call"][idx] = genes.get("j", "")
+                pass_idxs.append(idx)
+        # Bulk assign
+        for col, vals in germ_results.items():
+            if vals:
+                df[col] = df[col].copy()
+                df.loc[list(vals.keys()), col] = pd.Series(vals)
+        for col, vals in gene_results.items():
+            if vals:
+                if col not in df.columns:
+                    df[col] = ""
+                df.loc[list(vals.keys()), col] = pd.Series(vals)
+        pass_mask.loc[pass_idxs] = True
 
     pass_df = df[pass_mask]
     fail_df = df[~pass_mask]

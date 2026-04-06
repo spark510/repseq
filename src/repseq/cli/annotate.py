@@ -292,7 +292,7 @@ def main(argv: Iterable[str] | None = None) -> None:
                 cmd_ig.extend(["-c_region_db", str(path_ig_db_c)])
             run_cmd(cmd_ig, path_log_id, env=env)
 
-        # MakeDb (native — no Change-O subprocess)
+        # MakeDb via Change-O MakeDb.py
         path_mk = path_output_id / f"{sample_id}_db-pass.tsv"
         if bool_mk:
             if args.annotator == "igblast":
@@ -303,26 +303,29 @@ def main(argv: Iterable[str] | None = None) -> None:
                 path_align = Path(args.mk_path_imgt) / f"{sample_id}{args.mk_imgt_suffix}"
 
             if path_align.exists():
-                ref_pattern = str(Path(args.path_refs) / "concat_no_dup_*.fasta")
-                ref_files = sorted(glob.glob(ref_pattern))
+                # Prefer IMGT-gapped references for MakeDb.py (required for proper alignment)
+                ref_pattern_gapped = str(Path(args.path_refs) / "concat_gapped_*.fasta")
+                ref_files = sorted(glob.glob(ref_pattern_gapped))
                 if not ref_files:
-                    with path_log_id.open("a") as log_fh:
-                        log_fh.write(f"No reference fastas found with pattern {ref_pattern}\n")
+                    ref_pattern = str(Path(args.path_refs) / "concat_no_dup_*.fasta")
+                    ref_files = sorted(glob.glob(ref_pattern))
 
-                mk_result = make_db(
-                    aligner_file=str(path_align),
-                    seq_file=str(path_input_ig),
-                    ref_paths=ref_files if ref_files else [],
-                    annotator=args.annotator,
-                    out_format=args.mk_format,
-                    out_dir=str(path_output_id),
-                    out_name=sample_id,
-                    extended=True,
-                    cellranger_file=str(csv_10x) if mk_10x and csv_10x else None,
-                )
-                with path_log_id.open("a") as log_fh:
-                    log_fh.write(f"MakeDb pass: {mk_result.get('pass')}\n")
-                    log_fh.write(f"MakeDb fail: {mk_result.get('fail')}\n")
+                cmd_mk = [
+                    "MakeDb.py", args.annotator,
+                    "-i", str(path_align),
+                    "-s", str(path_input_ig),
+                    "-r",
+                ] + ref_files + [
+                    "--log", str(path_output_id / f"{sample_id}_makedb.log"),
+                    "--format", args.mk_format,
+                    "--extended",
+                    "--failed",
+                    "--outdir", str(path_output_id),
+                    "--outname", sample_id,
+                ]
+                if mk_10x and csv_10x:
+                    cmd_mk.extend(["--10x", str(csv_10x)])
+                run_cmd(cmd_mk, path_log_id)
             else:
                 with path_log_id.open("a") as log_fh:
                     log_fh.write(f"{path_align} does not exist.\n")

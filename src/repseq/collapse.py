@@ -65,15 +65,15 @@ def collapse_duplicates(
     Returns:
         Collapsed dataframe with 'collapse_count' column added.
     """
-    work = df.copy()
+    work = df
 
     # Separate preserved rows
     preserve_df = pd.DataFrame(columns=work.columns)
     collapse_df = work
-    if col_preserve and val_preserve_vec:
+    if col_preserve and val_preserve_vec and col_preserve in work.columns:
         keep = work[col_preserve].astype(str).isin([str(v) for v in val_preserve_vec])
-        preserve_df = work[keep].copy()
-        collapse_df = work[~keep].copy()
+        preserve_df = work.loc[keep]
+        collapse_df = work.loc[~keep]
 
     # Build groupby keys
     key_cols = [col_clone, col_seq]
@@ -125,8 +125,7 @@ def collapse_duplicates(
 
     # Recombine with preserved rows
     if not preserve_df.empty:
-        preserve_df = preserve_df.copy()
-        preserve_df["collapse_count"] = 1
+        preserve_df = preserve_df.assign(collapse_count=1)
         # Align columns
         all_cols = list(out.columns)
         for c in all_cols:

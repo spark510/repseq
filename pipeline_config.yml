@@ -1,111 +1,57 @@
 # repseq BCR Pipeline Configuration
-# Copy this file and edit paths for your system.
+# Copy this file to your project directory and edit.
 #
-# Usage (with samplesheet - recommended):
-#   python bcr_pipeline_runner.py --config pipeline_config.yml --input samplesheet.csv
+# Paths can use:
+#   ${REPSEQ_ROOT}  — repseq package root (protocols, output, etc.)
+#   ~/               — user home directory
+#   relative paths   — resolved from this config file's directory
 #
-# Usage (legacy - manually provide per-step CSVs):
-#   python bcr_pipeline_runner.py --config pipeline_config.yml
+# Usage:
+#   python -m repseq.cli.pipeline --config pipeline_config.yml
+#
+# Minimal setup: edit run_id, dataset_root, samplesheet, and preprocess paths.
 
 # --- Run identification ---
-run_id: "run_251202_snu"
-run_type: "bulk"                     # bulk, mab, nested, or 10x
-dataset_root: "~/bcr_2024/wu_practice"
+run_id: "my_run"
+run_type: "bulk"                       # bulk or 10x
+dataset_root: "./output"               # relative to this config file
 
-# --- Input (samplesheet) ---
-# nf-core/airrflow-compatible samplesheet CSV (recommended).
-# Pass via CLI: --input samplesheet.csv
-# Or set here:
-# samplesheet: "samplesheet.csv"
-#
-# Samplesheet columns:
-#   sample_id        (required) Unique sample identifier
-#   filename_R1      (FASTQ)    Forward read file
-#   filename_R2      (FASTQ)    Reverse read file
-#   filename         (assembled) FASTA (bulk) or AIRR TSV (single-cell)
-#   subject_id       (required) Subject/donor identifier
-#   species          (required) human or mouse
-#   tissue           (optional) e.g. blood, PBMC
-#   pcr_target_locus (required) IG (BCR) or TR (TCR)
-#   single_cell      (required) TRUE or FALSE
-#   sex, age, biomaterial_provider (optional metadata)
-#
-# Input type is auto-detected from samplesheet:
-#   filename_R1 populated → fastq (runs pRESTo preprocessing)
-#   filename populated + single_cell=FALSE → fasta
-#   filename populated + single_cell=TRUE → 10x
-#
-# All intermediate CSVs are auto-generated between pipeline steps.
+# --- Input ---
+# samplesheet CSV: sample_id, filename_R1, filename_R2, subject_id, species, pcr_target_locus, single_cell
+samplesheet: "./samplesheet.csv"       # relative to this config file
+input_type: "fastq"                    # fastq, fasta, or 10x
 
-# Override auto-detection if needed:
-# input_type: "fasta"              # fasta, fastq, or 10x
-
-# --- Preprocessing (only used when input_type=fastq) ---
-# pRESTo pipeline scripts and references
-# preprocess:
-#   script_phix_removal: "~/wu_presto/pipelines/preprocess-phix.sh"
-#   script_presto: "~/wu_presto/pipelines/presto-abseq.sh"
-#   script_fastq2fasta: "~/wu_presto/scripts/fastq2fasta.py"
-#   script_clean: "~/wu_presto/scripts/remove_inconsistent_c.py"
-#   primer_r1: "~/wu_presto/protocols/AbSeq/AbSeq_R1_Human_IG_Primers.fasta"
-#   primer_r2: "~/wu_presto/protocols/AbSeq/AbSeq_R2_TS.fasta"
-#   path_ic: "~/wu_presto/protocols/AbSeq/AbSeq_Human_IG_InternalCRegion.fasta"
-#   ref_v: "~/ref_germline/imgt_human_ig_v.fasta"
-#   coord: "illumina"
-#   run_phix_removal: false
-#   cs_keep: false
+# --- Preprocessing (only for input_type=fastq) ---
+preprocess:
+  primer_r1: "${REPSEQ_ROOT}/protocols/AbSeq/AbSeq_R1_Human_IG_Primers.fasta"
+  primer_r2: "${REPSEQ_ROOT}/protocols/AbSeq/AbSeq_R2_TS.fasta"
+  path_ic:   "${REPSEQ_ROOT}/protocols/AbSeq/AbSeq_Human_IG_InternalCRegion.fasta"
+  ref_v:     "${REPSEQ_ROOT}/output/ref_germline/imgt_select/IMGT_vquest_release202518-3/Homo_sapiens/IG/imgt_human_ig_v.fasta"
+  coord: "illumina"
+  run_phix_removal: false
+  cs_keep: false
 
 # --- Conda environment ---
-conda_env: "repseq"                   # set to "" to run without conda
+conda_env: "repseq"                    # set to "" to skip conda activation
 
-# --- IgBLAST setup ---
-# Directory containing the IgBLAST installation (bin/, internal_data/, etc.)
-igblast_dirname: "igblast-1.22.0"
-# The binary is auto-resolved as: {dataset_root}/{igblast_dirname}/bin/igblastn
-# Override with igblast_binary if your layout differs.
-
-# --- IMGT germline references ---
-# Release folder name under {dataset_root}/ref_germline/imgt_select/
+# --- IgBLAST / IMGT (defaults work if you ran setup_igblast.py) ---
+igblast_dirname: "igblast_db"
 imgt_release: "IMGT_vquest_release202518-3"
-
-# Species and chain type determine the IMGT subdirectory:
-#   {dataset_root}/ref_germline/imgt_select/{imgt_release}/{species}/{locus}/
 species: "Homo_sapiens"
-locus: "IG"                          # IG for BCR, TR for TCR
-
-# FASTA database names (without .fasta extension, found in the IMGT directory above)
-imgt_v: "imgt_no_dup_hs_IG_V_202518-3"
-imgt_d: "imgt_no_dup_hs_IG_D_202518-3"
-imgt_j: "imgt_no_dup_hs_IG_J_202518-3"
-
-# Concatenated FASTA references for tigger genotyping & CreateGermlines
-# Located at: {imgt_root}/{filename}
-imgt_v_concat: "concat_no_dup_V.fasta"
-imgt_d_concat: "concat_no_dup_D.fasta"
-imgt_j_concat: "concat_no_dup_J.fasta"
-
-# C region database name for IgBLAST C-region annotation
-c_region_db: "ncbi_human_c_genes"
+locus: "IG"                            # IG for BCR, TR for TCR
+organism: "human"
+seqtype: "Ig"                          # Ig or TR
 
 # --- Analysis parameters ---
-clone_threshold: "0.15"              # Hamming distance threshold for clone inference
-heavy_segment_limits: "19,312"       # CDR region limits for mutation analysis
-nproc: 4                             # Parallel workers
+clone_threshold: "0.15"                # Hamming distance threshold for clone inference
+# clone_engine: "scipy"                # scipy (default) or mmseqs2
+nproc: 4                               # Parallel workers
 
-# --- Organism / annotation ---
-organism: "human"
-seqtype: "Ig"                        # Ig or TR
-
-# --- Column names (AIRR standard; rarely need changing) ---
-col_v_genotyped: "v_call_genotyped"
-col_subject: "subject_id"
-col_seq_alignment: "sequence_alignment"
-col_germ_alignment: "germline_alignment"
-col_seq_id: "sequence_id"
-col_clone: "clone_id"
-col_duplicate_count: "duplicate_count"
-
-# --- Collapse duplicates options ---
-col_preserve: "seq_type"             # keep rows with val_preserve uncollapsed
-val_preserve: "mAb"
-col_distinct: "sample_id,prcons"     # additional grouping for collapse
+# --- Advanced (rarely need changing) ---
+# imgt_v: "imgt_human_ig_v"
+# imgt_d: "imgt_human_ig_d"
+# imgt_j: "imgt_human_ig_j"
+# c_region_db: "ncbi_human_c_genes"
+# heavy_segment_limits: "19,312"
+# qc_col_na: "prcons, cregion, germline_alignment, cdr3, productive"
+# presto_cleanup: true

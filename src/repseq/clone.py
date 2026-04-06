@@ -15,6 +15,10 @@ distance <= threshold.
 from __future__ import annotations
 
 import logging
+import os
+import shutil
+import subprocess
+import tempfile
 from dataclasses import dataclass
 from concurrent.futures import ProcessPoolExecutor
 from typing import Dict, Iterable, List, Tuple
@@ -112,6 +116,88 @@ def _single_linkage_labels_from_sequences(seqs: List[str], threshold: float) -> 
     return labels
 
 
+def _mmseqs_cluster_labels(seqs: List[str], threshold: float) -> List[int]:
+    """Cluster sequences using MMseqs2 easy-cluster.
+
+    MMseqs2 uses --min-seq-id as *similarity* threshold, so we pass
+    ``1 - threshold`` (our threshold is a *distance*).
+
+    Returns labels in first-seen order (1..K), same contract as
+    ``_single_linkage_labels_from_sequences``.
+    """
+    mmseqs_bin = shutil.which("mmseqs")
+    if mmseqs_bin is None:
+        raise RuntimeError("mmseqs2 binary not found in PATH")
+
+    n = len(seqs)
+    if n == 0:
+        return []
+    if n == 1:
+        return [1]
+
+    min_seq_id = max(0.0, 1.0 - threshold)
+
+    with tempfile.TemporaryDirectory(prefix="repseq_mmseqs_") as tmpdir:
+        fasta_path = os.path.join(tmpdir, "input.fasta")
+        out_prefix = os.path.join(tmpdir, "result")
+        tmp_mmseqs = os.path.join(tmpdir, "tmp")
+
+        # Write sequences as FASTA (use index as ID)
+        with open(fasta_path, "w") as fh:
+            for i, seq in enumerate(seqs):
+                fh.write(f">seq{i}\n{seq}\n")
+
+        # Use high sensitivity for short CDR3 sequences (~30-90 nt)
+        seq_len_est = len(seqs[0]) if seqs else 50
+        kmer_size = max(5, min(7, seq_len_est // 4))
+
+        cmd = [
+            mmseqs_bin, "easy-cluster",
+            fasta_path, out_prefix, tmp_mmseqs,
+            "--min-seq-id", f"{min_seq_id:.4f}",
+            "-c", "0.9",
+            "--cov-mode", "5",       # shortest seq coverage
+            "--cluster-mode", "1",   # connected component (single-linkage-like)
+            "--alignment-mode", "3", # global alignment
+            "--seq-id-mode", "0",    # alignment length based identity
+            "-k", str(kmer_size),
+            "-s", "7.5",            # max sensitivity
+            "--threads", "1",
+            "-v", "0",
+        ]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        # Parse cluster TSV: rep_id \t member_id
+        tsv_path = out_prefix + "_cluster.tsv"
+        rep_to_label: Dict[str, int] = {}
+        labels_map: Dict[int, int] = {}
+        next_label = 1
+
+        with open(tsv_path) as fh:
+            for line in fh:
+                parts = line.strip().split("\t")
+                if len(parts) < 2:
+                    continue
+                rep_id, member_id = parts[0], parts[1]
+                if rep_id not in rep_to_label:
+                    rep_to_label[rep_id] = next_label
+                    next_label += 1
+                member_idx = int(member_id.replace("seq", ""))
+                labels_map[member_idx] = rep_to_label[rep_id]
+
+    # Build label list in original order, re-label in first-seen order
+    raw = [labels_map.get(i, 0) for i in range(n)]
+    seen: Dict[int, int] = {}
+    relabel_next = 1
+    labels: List[int] = []
+    for lab in raw:
+        if lab not in seen:
+            seen[lab] = relabel_next
+            relabel_next += 1
+        labels.append(seen[lab])
+    return labels
+
+
 @dataclass
 class CloneResult:
     db_clust: pd.DataFrame | None
@@ -126,6 +212,7 @@ def _cluster_one_group(
     clone_col: str,
     threshold: float,
     maxmiss: int,
+    engine: str = "scipy",
 ) -> Tuple[str, pd.DataFrame | None, pd.DataFrame | None]:
     miss = grp_df[sequence_col].astype(str).map(_count_non_acgt)
     keep = miss <= maxmiss
@@ -137,12 +224,15 @@ def _cluster_one_group(
 
     seqs = work_df[sequence_col].astype(str).tolist()
     seq_lens = {len(s) for s in seqs}
-    if len(seq_lens) != 1:
+    if len(seq_lens) != 1 and engine != "mmseqs2":
         raise ValueError(
             f"All sequences in a partition must have equal length; group={grp_name}, lengths={sorted(seq_lens)}"
         )
 
-    labels = _single_linkage_labels_from_sequences(seqs, threshold=threshold)
+    if engine == "mmseqs2":
+        labels = _mmseqs_cluster_labels(seqs, threshold=threshold)
+    else:
+        labels = _single_linkage_labels_from_sequences(seqs, threshold=threshold)
     work_df[clone_col] = [f"{grp_name}_{lab}" for lab in labels]
     return grp_name, work_df, (fail_df if not fail_df.empty else None)
 
@@ -157,15 +247,20 @@ def define_clone_db(
     linkage: str = "single",
     parallel: bool = False,
     nproc: int = 1,
+    engine: str = "scipy",
 ) -> CloneResult:
     """
     Python port of defineCloneDb from old/bcr_infer_clone.R.
 
+    Args:
+        engine: Clustering engine. "scipy" (default) uses scipy single-linkage
+                hierarchical clustering. "mmseqs2" uses MMseqs2 easy-cluster.
     Notes:
-    - This implementation supports `linkage="single"` only.
+    - scipy engine supports `linkage="single"` only.
+    - mmseqs2 engine uses connected-component clustering (similar to single-linkage).
     - Returned tables are concatenated across all partitions.
     """
-    if linkage != "single":
+    if engine == "scipy" and linkage != "single":
         raise NotImplementedError("Native Python currently supports linkage='single' only.")
     if not (0 <= float(threshold) <= 1):
         raise ValueError("threshold must be in [0, 1].")
@@ -183,6 +278,7 @@ def define_clone_db(
             clone_column,
             float(threshold),
             int(maxmiss),
+            engine,
         )
         for grp_name, grp_df in groups
     ]
