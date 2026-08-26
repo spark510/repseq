@@ -112,6 +112,17 @@ All other paths use `${REPSEQ_ROOT}` macro and resolve automatically.
 python -m repseq.cli.pipeline --config pipeline_config.yml
 ```
 
+### 4. Adding new samples later
+
+Add new rows to `samplesheet.csv` with the same `subject_id` as existing samples, then re-run:
+
+```bash
+python -m repseq.cli.pipeline --config pipeline_config.yml
+```
+
+- **Annotate** skips samples whose output already exists — only new samples are re-annotated
+- **TIgGER → mutation** re-runs for the entire subject (all samples pooled together)
+
 ### 4. Build lineage trees (optional)
 
 ```bash
@@ -130,39 +141,44 @@ FASTQ input
   |
   v
 [1] preprocess ---- pRESTO: QC, primer masking, UMI consensus, assembly, collapse
-  |
+  |                 (per sample)
   v
 [2] annotate ------ IgBLAST + Change-O MakeDb + QC + heavy/light split
+  |                 (per sample — skips samples with existing output)
+  v
+  +-- concat ------  Pool samples by subject_id into one TSV per subject
   |
   v
-[3] tigger -------- V-gene genotyping (novel allele detection)
-  |
+[3] tigger -------- V-gene genotyping using all samples from same subject
+  |                 (per subject)
   v
 [4] partition ----- Group by V-J-junction length (VJL partitioning)
-  |
+  |                 (per subject)
   v
 [5] dtn_calc ------ Distance-to-nearest for threshold estimation
-  |
+  |                 (per subject)
   v
 [6] dtn_visualize - Threshold distribution plots
-  |
+  |                 (per subject)
   v
 [7] infer_clone --- Clone inference (single-linkage clustering)
-  |
+  |                 (per subject — clones are shared across samples)
   v
 [8] create_germlines  Reconstruct clonal germline sequences
-  |
+  |                 (per subject)
   v
 [9] collapse ------ Deduplicate sequences within clones
-  |
+  |                 (per subject)
   v
 [10] mutation ----- Somatic hypermutation (R/S) analysis
-  |
+  |                 (per subject — sample_id column preserved for downstream filtering)
   v
 [optional] build_trees  IgPhyML clonal lineage trees
 ```
 
 For pre-assembled FASTA input (`input_type: "fasta"`), step 1 is skipped.
+
+> **subject_id grouping**: Steps 3–10 operate on all samples from the same `subject_id` pooled together. This ensures clones are defined consistently across tissue compartments or time points from the same donor. The `sample_id` column is preserved in all output TSVs for per-sample filtering.
 
 ## Output Structure
 
@@ -217,13 +233,13 @@ preprocess:
   primer_r1: "${REPSEQ_ROOT}/protocols/AbSeq/AbSeq_R1_Human_IG_Primers.fasta"
   primer_r2: "${REPSEQ_ROOT}/protocols/AbSeq/AbSeq_R2_TS.fasta"
   path_ic:   "${REPSEQ_ROOT}/protocols/AbSeq/AbSeq_Human_IG_InternalCRegion.fasta"
-  ref_v:     "${REPSEQ_ROOT}/output/ref_germline/imgt_select/latest/Homo_sapiens/IG/imgt_human_ig_v.fasta"
+  ref_v:     "${REPSEQ_ROOT}/output/ref_germline/imgt_select/IMGT_vquest_release202518-3/Homo_sapiens/IG/imgt_human_ig_v.fasta"
   coord: "illumina"
   cs_keep: false
 
 # --- Database ---
 igblast_dirname: "igblast_db"        # IgBLAST directory name under dataset_root
-imgt_release: "latest"               # or specific: "IMGT_vquest_release202518-3"
+imgt_release: "IMGT_vquest_release202518-3"   # pin a release; see IMGT Version Management
 species: "Homo_sapiens"
 locus: "IG"                          # IG (BCR) or TR (TCR)
 
@@ -260,10 +276,25 @@ python -m repseq.cli.pipeline --config config.yml
 python -m repseq.cli.pipeline --config config.yml --dry-run
 
 # Resume from a specific step
-python -m repseq.cli.pipeline --config config.yml --start-from annotate
+python -m repseq.cli.pipeline --config config.yml --start-from tigger
 
 # Stop after a specific step
-python -m repseq.cli.pipeline --config config.yml --stop-after tigger
+python -m repseq.cli.pipeline --config config.yml --stop-after annotate
+
+# Run a single step only
+python -m repseq.cli.pipeline --config config.yml \
+  --start-from infer_clone --stop-after infer_clone
+
+# Add new samples → re-annotate new only, re-run subject steps
+# (just add rows to samplesheet.csv and re-run — no flags needed)
+python -m repseq.cli.pipeline --config config.yml
+```
+
+Available step names for `--start-from` / `--stop-after`:
+
+```
+preprocess → annotate → tigger → partition → dtn_calc → dtn_visualize
+→ infer_clone → create_germlines → collapse_duplicates → mutation
 ```
 
 ### Lineage Trees
@@ -292,7 +323,7 @@ python -m repseq.cli.setup
 python -m repseq.cli.setup --list-versions
 
 # Install specific version
-python -m repseq.cli.setup --imgt-release IMGT_vquest_release202612-4
+python -m repseq.cli.setup --imgt-release IMGT_vquest_release202518-3
 ```
 
 ### Utilities
@@ -326,14 +357,27 @@ repseq supports multiple IMGT germline reference versions side by side:
 
 ```
 output/ref_germline/imgt_select/
-├── IMGT_vquest_release202518-3/
-├── IMGT_vquest_release202612-4/
-└── latest -> IMGT_vquest_release202612-4   # symlink
+└── IMGT_vquest_release202518-3/
 ```
 
-- Set `imgt_release: "latest"` in config to always use the newest
-- Set a specific version for reproducibility
-- Run `python -m repseq.cli.setup` to update to the latest IMGT release
+**Pin an explicit release in `imgt_release` for any analysis run.** The IMGT
+germline set is not static -- between releases 202518-3 and 202631-1 the
+functional human IG reference gained 4 V alleles and 2 IGLJ alleles, and
+IGHV1-2*08 was replaced by IGHV1-2*09. A moving pointer therefore means the
+same config can produce different V/J calls before and after a re-run of
+setup.
+
+`python -m repseq.cli.setup` also creates a `latest` symlink next to the
+release directories. It is a convenience for exploration and for checking what
+the newest release contains -- do not point an analysis config at it.
+
+Every run records the release it actually used in
+`<run_id>/aux/run_manifest_<run_id>.json`, including the resolved name when
+`latest` was used, so a finished result can always be traced back to its
+reference set.
+
+To move to a newer release, run `python -m repseq.cli.setup` and then update
+`imgt_release` in the config explicitly.
 
 ## Clone Clustering Engines
 
@@ -341,6 +385,83 @@ output/ref_germline/imgt_select/
 |--------|---------|----------|
 | `scipy` (default) | `clone_engine: "scipy"` | Small-medium datasets, exact results |
 | `mmseqs2` | `clone_engine: "mmseqs2"` | Large datasets (100K+ sequences) |
+
+## Clone Modes (scBCR)
+
+For single-cell BCR data with paired heavy+light chains:
+
+```yaml
+clone_mode: "heavy"      # Default: clone by heavy chain only (bulk + sc)
+clone_mode: "hl"         # Paired: group by heavy+light V/J/junction (sc only)
+clone_mode: "propagate"  # Heavy-first: clone by heavy → propagate to light (sc only)
+```
+
+| Mode | Grouping | Use case |
+|------|----------|----------|
+| `heavy` | IGH V/J/junction only | Bulk BCR, any data |
+| `hl` | IGH+IGK/IGL V/J/junction (per cell) | 10x scBCR with paired chains |
+| `propagate` | Clone by heavy → copy clone_id to light via cell_id | 10x scBCR, preserves H-L pairing |
+
+## 10x Single-Cell BCR
+
+### Basic usage
+
+```yaml
+# scrna_config.yml
+run_id: "my_10x_bcr"
+run_type: "10x"
+input_type: "10x"
+samplesheet: "./scrna_samplesheet.csv"
+clone_mode: "heavy"   # or "hl" / "propagate"
+```
+
+```csv
+# scrna_samplesheet.csv
+sample_id,filename,subject_id,species,pcr_target_locus,single_cell
+VDJ1,/data/VDJ1/outs/filtered_contig.fasta,Donor1,human,IG,TRUE
+VDJ2,/data/VDJ2/outs/filtered_contig.fasta,Donor2,human,IG,TRUE
+```
+
+### Multiplexed samples (demux)
+
+For multiplexed 10x libraries (CellPlex, hashtag, etc.), add `demux_file` and `demux_format`:
+
+```csv
+sample_id,filename,subject_id,demux_file,demux_format,...,single_cell
+VDJ1,/data/VDJ1/outs/filtered_contig.fasta,multi,/data/VDJ1/souporcell/clusters.tsv,souporcell,...,TRUE
+```
+
+The pipeline automatically:
+1. Parses the demux file (singlets only)
+2. Splits contigs by subject (barcode → subject mapping)
+3. Runs each subject independently through all steps
+
+Supported demux formats:
+
+| Format | File | Key columns |
+|--------|------|-------------|
+| `souporcell` | clusters.tsv | barcode, status, cluster |
+| `vireo` | donor_ids.tsv | cell, donor_id |
+| `hashtag` | any CSV/TSV | auto-detects barcode + subject columns |
+| `auto` | any | auto-detects format from header |
+
+### Demux utilities
+
+```bash
+# Validate demux assignment before running pipeline
+python -m repseq.cli.demux validate \
+  --contigs /data/VDJ1/outs/filtered_contig_annotations.csv \
+  --demux /data/VDJ1/souporcell/clusters.tsv
+
+# Manual split (outside pipeline)
+python -m repseq.cli.demux split \
+  --fasta /data/VDJ1/outs/filtered_contig.fasta \
+  --demux /data/VDJ1/souporcell/clusters.tsv \
+  --sample-id VDJ1 -o /output/split/
+
+# Generate samplesheet from split results
+python -m repseq.cli.demux samplesheet --input-dir /output/split/ -o samplesheet.csv
+```
 
 ## License
 
