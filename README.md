@@ -386,9 +386,11 @@ IGHV set gains `IGHV1-2*09`, `IGHV3-20*05`, `IGHV3-30-7*01`, `IGHV3-30-9*01`,
 `IGHV4-30-6*01` and `IGHV4-30-8*01`. A moving pointer therefore means the same
 config can produce different V/J calls before and after a re-run of setup.
 
-`python -m repseq.cli.setup` also creates a `latest` symlink next to the
-release directories. It is a convenience for exploration and for checking what
-the newest release contains -- do not point an analysis config at it.
+`python -m repseq.cli.setup` also maintains a `latest` symlink next to the
+release directories. It tracks the highest release code installed, not the one
+installed most recently, so fetching an archived release afterwards leaves it
+where it is. It is a convenience for exploration and for checking what the
+newest release contains -- do not point an analysis config at it.
 
 Every run records the release it actually used in
 `<run_id>/aux/run_manifest_<run_id>.json`, including the resolved name when
