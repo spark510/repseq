@@ -164,34 +164,65 @@ def download_gapped_refs(outdir: Path, species: str = "human") -> Path:
     gapped_dir = outdir / "gapped"
     gapped_dir.mkdir(parents=True, exist_ok=True)
 
-    fetch_script = _package_root() / "scripts" / "fetch_imgtdb.sh"
+    # Candidates: bundled script first, then whatever is on PATH.
+    # shutil.which() returns None when missing -- never turn that into Path(""),
+    # which resolves to "." (a directory) and would be handed to bash.
+    candidates = [_package_root() / "scripts" / "fetch_imgtdb.sh"]
+    on_path = shutil.which("fetch_imgtdb.sh")
+    if on_path:
+        candidates.append(Path(on_path))
 
-    # Try Immcantation fetch_imgtdb.sh first
-    immcantation_paths = [
-        fetch_script,
-        Path(shutil.which("fetch_imgtdb.sh") or ""),
-    ]
-    for script in immcantation_paths:
-        if script.exists():
-            log(f"[2/4] Downloading gapped references (fetch_imgtdb.sh)...")
-            subprocess.run(
-                ["bash", str(script), "-o", str(gapped_dir)],
-                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-            return gapped_dir
-
-    # Fallback: try changeo's fetch
-    fetch_bin = shutil.which("fetch_imgtdb.sh")
-    if fetch_bin:
-        log(f"[2/4] Downloading gapped references (changeo fetch_imgtdb.sh)...")
-        subprocess.run(
-            [fetch_bin, "-o", str(gapped_dir)],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    for script in candidates:
+        if not script.is_file():
+            continue
+        log(f"[2/4] Downloading gapped references (fetch_imgtdb.sh: {script})...")
+        proc = subprocess.run(
+            ["bash", str(script), "-o", str(gapped_dir)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
         )
-        return gapped_dir
+        if proc.returncode == 0:
+            return gapped_dir
+        log(f"[2/4] WARNING: {script} failed (exit {proc.returncode}).")
+        if proc.stderr:
+            log("       " + proc.stderr.strip().splitlines()[-1])
 
-    log("[2/4] WARNING: fetch_imgtdb.sh not found. Gapped references not downloaded.")
-    log("       Install changeo or place fetch_imgtdb.sh in scripts/")
+    # No usable script: pull the IMGT-gapped sets straight from GeneDB
+    # (query 7.1 = gapped, vs 7.2 = ungapped used in step 1).
+    log("[2/4] fetch_imgtdb.sh unavailable -- downloading gapped refs from IMGT GeneDB...")
+    return _download_gapped_from_genedb(gapped_dir, species)
+
+
+def _download_gapped_from_genedb(gapped_dir: Path, species: str = "human") -> Path:
+    """Fetch IMGT-gapped V/D/J FASTAs from GeneDB into the fetch_imgtdb.sh layout."""
+    import time
+
+    species_query = SPECIES_MAP.get(species, species)
+    vdj_dir = gapped_dir / "human" / "vdj"
+    vdj_dir.mkdir(parents=True, exist_ok=True)
+
+    for (chain, segment), label in QUERIES.items():
+        # _concat_gapped() expects imgt_human_IGHV.fasta (no chain/segment separator)
+        fpath = vdj_dir / f"imgt_human_{chain}{segment}.fasta"
+        if fpath.exists() and fpath.stat().st_size > 100:
+            log(f"    {fpath.name} already exists, skipping")
+            continue
+
+        url = f"{IMGT_GENEDB_BASE}?query=7.1+{label}&species={species_query}"
+        log(f"    Downloading gapped {chain} {segment}...")
+        try:
+            req = Request(url, headers={"User-Agent": "repseq-setup/1.0"})
+            html = urlopen(req, timeout=60).read().decode("utf-8", errors="replace")
+            fasta = _extract_fasta(html)
+            n_seqs = fasta.count(">")
+            if n_seqs == 0:
+                log(f"    WARNING: 0 gapped sequences for {chain} {segment}")
+            else:
+                fpath.write_text(fasta)
+                log(f"    -> {n_seqs} sequences")
+        except Exception as e:
+            log(f"    ERROR: {e}")
+        time.sleep(1)
+
     return gapped_dir
 
 
