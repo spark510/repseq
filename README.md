@@ -316,15 +316,31 @@ python -m repseq.cli.build_trees -i germ_pass.tsv -o trees/ \
 ### Database Management
 
 ```bash
-# Setup (auto-detect latest IMGT)
+# Setup (installs the current IMGT release)
 python -m repseq.cli.setup
 
-# List installed IMGT versions
+# List releases IMGT publishes (current + archived)
+python -m repseq.cli.setup --list-releases
+
+# List releases installed here
 python -m repseq.cli.setup --list-versions
 
-# Install specific version
-python -m repseq.cli.setup --imgt-release IMGT_vquest_release202518-3
+# Install a specific release, current or archived
+python -m repseq.cli.setup --imgt-release 202518-3
+
+# TCR references
+python -m repseq.cli.setup --imgt-release 202518-3 --locus TR
 ```
+
+References come from the IMGT/V-QUEST reference directory: the current release
+from `/download/V-QUEST/`, older ones from `/download/V-QUEST/archives/`.
+Archived downloads carry their own `IMGT_vquest_release.txt`, which setup
+checks against the requested release and refuses to install on a mismatch.
+
+That directory is IMGT-gapped, so one download yields both forms setup needs:
+the gapped FASTAs are kept as-is for Change-O (`concat_gapped_*.fasta`) and the
+ungapped ones are derived by dropping the `.` spacers for the IgBLAST search
+database (`imgt_human_ig_*.fasta`, `concat_no_dup_*.fasta`).
 
 ### Utilities
 
@@ -360,12 +376,15 @@ output/ref_germline/imgt_select/
 └── IMGT_vquest_release202518-3/
 ```
 
+Install as many as you need -- `--imgt-release` fetches any release IMGT still
+archives, so a past reference set can always be reproduced rather than only
+whatever is current today.
+
 **Pin an explicit release in `imgt_release` for any analysis run.** The IMGT
-germline set is not static -- between releases 202518-3 and 202631-1 the
-functional human IG reference gained 4 V alleles and 2 IGLJ alleles, and
-IGHV1-2*08 was replaced by IGHV1-2*09. A moving pointer therefore means the
-same config can produce different V/J calls before and after a re-run of
-setup.
+germline set is not static: between 202518-3 and 202631-1 the functional human
+IGHV set gains `IGHV1-2*09`, `IGHV3-20*05`, `IGHV3-30-7*01`, `IGHV3-30-9*01`,
+`IGHV4-30-6*01` and `IGHV4-30-8*01`. A moving pointer therefore means the same
+config can produce different V/J calls before and after a re-run of setup.
 
 `python -m repseq.cli.setup` also creates a `latest` symlink next to the
 release directories. It is a convenience for exploration and for checking what
