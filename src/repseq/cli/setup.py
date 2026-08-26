@@ -480,21 +480,52 @@ def _symlink(src: Path, dst: Path) -> None:
 # Step 4: Create 'latest' symlink
 # ---------------------------------------------------------------------------
 
-def create_latest_symlink(output_dir: Path, release: str) -> None:
-    """Create latest -> release symlink in ref_germline/imgt_select/."""
-    log(f"[3/3] Creating 'latest' symlink -> {release}")
-    imgt_select = output_dir / "ref_germline" / "imgt_select"
-    latest = imgt_select / "latest"
-    target = imgt_select / release
+def release_sort_key(release: str) -> tuple[int, int]:
+    """Order releases by their IMGT code, e.g. 202518-3 -> (202518, 3).
 
-    if not target.exists():
-        log(f"    WARNING: {target} does not exist")
+    Unrecognised names sort below every real release so a stray directory
+    cannot win the 'latest' symlink.
+    """
+    m = re.match(r"(\d{6})-(\d+)$", release_code(release))
+    return (int(m.group(1)), int(m.group(2))) if m else (-1, -1)
+
+
+def installed_releases(output_dir: Path) -> list[str]:
+    """Release directories under ref_germline/imgt_select/, oldest first."""
+    imgt_select = output_dir / "ref_germline" / "imgt_select"
+    if not imgt_select.is_dir():
+        return []
+    names = [
+        d.name for d in imgt_select.iterdir()
+        if d.is_dir() and not d.is_symlink() and release_sort_key(d.name) != (-1, -1)
+    ]
+    return sorted(names, key=release_sort_key)
+
+
+def create_latest_symlink(output_dir: Path, release: str) -> None:
+    """Point 'latest' at the newest installed release.
+
+    It tracks the highest release code present, not whichever run happened to
+    finish last: installing an archived release after a current one used to
+    drag 'latest' backwards onto the older set, which is the opposite of what
+    the name promises.
+    """
+    imgt_select = output_dir / "ref_germline" / "imgt_select"
+    installed = installed_releases(output_dir)
+    if not installed:
+        log("[3/3] WARNING: no installed releases found; 'latest' not created")
         return
 
-    if latest.is_symlink():
+    newest = installed[-1]
+    log(f"[3/3] Pointing 'latest' at the newest installed release -> {newest}")
+    if release_sort_key(release) < release_sort_key(newest):
+        log(f"    (just installed {release}, which is older than {newest})")
+
+    latest = imgt_select / "latest"
+    if latest.is_symlink() or latest.exists():
         latest.unlink()
-    latest.symlink_to(target.name)  # relative symlink
-    log(f"    {latest} -> {target.name}")
+    latest.symlink_to(newest)  # relative symlink
+    log(f"    {latest} -> {newest}")
 
 
 # ---------------------------------------------------------------------------
