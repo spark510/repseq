@@ -215,3 +215,56 @@ def test_diagnostics_on_dataset_without_multi_heavy():
     _, _, stats = dominant_pair_qc(df)
     diag = second_heavy_diagnostics(stats)
     assert diag["n_multi_heavy"] == 0
+
+
+# --- pipeline wiring -------------------------------------------------------
+
+def test_pipeline_defaults_to_chain_count():
+    """The new method is opt-in; existing runs must be unaffected."""
+    from repseq.cli.pipeline import WorkflowConfig, BCRWorkflow
+
+    cmd = BCRWorkflow(WorkflowConfig())._annotate_cmd("10x")
+    assert "--cell-qc-method" in cmd
+    assert cmd[cmd.index("--cell-qc-method") + 1] == "chain_count"
+    # no dominant-pair thresholds leak into a chain_count run
+    assert not [x for x in cmd if x.startswith("--dp-")]
+
+
+def test_pipeline_forwards_only_configured_thresholds():
+    """Unset thresholds stay with repseq.dominant_pair, not a stale copy."""
+    from repseq.cli.pipeline import WorkflowConfig, BCRWorkflow
+
+    cfg = WorkflowConfig()
+    cfg.cell_qc_method = "dominant_pair"
+    cfg.dp_ambient_ratio = 0.15
+    cfg.dp_drop_doublets = True
+    cmd = BCRWorkflow(cfg)._annotate_cmd("10x")
+
+    assert cmd[cmd.index("--cell-qc-method") + 1] == "dominant_pair"
+    assert cmd[cmd.index("--dp-ambient-ratio") + 1] == "0.15"
+    assert cmd[cmd.index("--dp-drop-doublets") + 1] == "true"
+    assert "--dp-doublet-ratio" not in cmd
+    assert "--dp-recurrence-min-cells" not in cmd
+
+
+def test_annotate_cli_accepts_dominant_pair_flags():
+    from repseq.cli.annotate import parse_args
+
+    required = []
+    for flag in ("--project-id", "--run-type", "--annotator", "--top-dir",
+                 "--bool-ig", "--bool-mk", "--bool-qc", "--bool-sp",
+                 "--path-igdata", "--path-igblastn", "--path-refs",
+                 "--ig-organism", "--ig-seqtype", "--ig-vdb", "--ig-ddb",
+                 "--ig-jdb", "--bool-align-c", "--ig-cdb", "--ig-format",
+                 "--mk-10x", "--mk-format", "--path-qc-wrapper",
+                 "--path-qc-helper"):
+        required += [flag, "x"]
+    required += ["--nproc", "1"]
+
+    assert parse_args(required).cell_qc_method == "chain_count"
+
+    args = parse_args(required + ["--cell-qc-method", "dominant_pair",
+                                  "--dp-ambient-ratio", "0.15"])
+    assert args.cell_qc_method == "dominant_pair"
+    assert args.dp_ambient_ratio == 0.15
+    assert args.dp_doublet_ratio is None

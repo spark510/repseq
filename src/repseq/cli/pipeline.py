@@ -222,6 +222,23 @@ class WorkflowConfig:
     cell_qc_logic: str = "1H_min1L"    # 1H_1L | 1H_min1L | 1H | 1H_min1L_or_min1H_1L
     strict_heavy: bool = False         # True = R-faithful exactly-1-heavy (drop multi-heavy)
     annotate_dual: bool = False        # annotate dual-chain info instead of discarding it
+    # How a cell's representative receptor is chosen (10x only).
+    #   "chain_count"   : cell_qc_logic/strict_heavy above -- a cell with an
+    #                     extra productive heavy is discarded.
+    #   "dominant_pair" : keep the top-UMI H+L pair and treat the extra chain as
+    #                     evidence (ambient vs doublet) rather than grounds for
+    #                     removal, so ambient VDJ from an expanded plasma-cell
+    #                     clone stops preferentially deleting plasma cells.
+    cell_qc_method: str = "chain_count"
+    # dominant_pair thresholds. None -> the defaults in repseq.dominant_pair.
+    # These are exploratory values, not biological constants: run
+    # `repseq.cli.dominant_pair --diagnose-only` on the data and look at the
+    # second-heavy UMI/ratio distributions before pinning them.
+    dp_ambient_ratio: Optional[float] = None
+    dp_ambient_abs_umi: Optional[float] = None
+    dp_doublet_ratio: Optional[float] = None
+    dp_recurrence_min_cells: Optional[int] = None
+    dp_drop_doublets: bool = False     # False = flag only; combine with GEX doublet calls
     presto_cleanup: bool = True        # auto-remove intermediate files after pipeline
     nproc: int = 4
     species: str = "Homo_sapiens"
@@ -264,8 +281,8 @@ class WorkflowConfig:
     # Reuse a sample's existing annotate output instead of re-running it. The
     # check is pure file existence — it has no idea the QC/MakeDb parameters
     # changed — so any run that alters cell_qc_logic / strict_heavy / qc_col_na /
-    # annotate_c / the IMGT reference must set this False or the old output is
-    # silently kept.
+    # annotate_c / cell_qc_method / the dp_* thresholds / the IMGT reference must
+    # set this False or the old output is silently kept.
     annotate_skip_existing: bool = True
     run_igblast: bool = False  # run igblastn before MakeDb (set True for fresh FASTA input)
     annotate_c: bool = True   # annotate C-region (requires c_region_db)
@@ -1635,7 +1652,7 @@ class BCRWorkflow:
         # otherwise) — leaving this at annotate.py's "bcr" default silently
         # fails every TCR row ("TRAV..." doesn't start with "IG").
         chain_type = "bcr" if c.locus == "IG" else "tcr"
-        return [
+        cmd = [
             sys.executable, "-m", "repseq.cli.annotate",
             "--project-id", c.run_id,
             "--run-type", run_type,
@@ -1695,7 +1712,21 @@ class BCRWorkflow:
             "--strict-heavy", "true" if c.strict_heavy else "false",
             "--annotate-dual", "true" if c.annotate_dual else "false",
             "--skip-existing", "true" if c.annotate_skip_existing else "false",
+            "--cell-qc-method", c.cell_qc_method,
         ]
+        if c.cell_qc_method == "dominant_pair":
+            # Only forward thresholds that were actually configured; annotate
+            # leaves the rest to repseq.dominant_pair's own defaults.
+            for flag, val in [
+                ("--dp-ambient-ratio", c.dp_ambient_ratio),
+                ("--dp-ambient-abs-umi", c.dp_ambient_abs_umi),
+                ("--dp-doublet-ratio", c.dp_doublet_ratio),
+                ("--dp-recurrence-min-cells", c.dp_recurrence_min_cells),
+            ]:
+                if val is not None:
+                    cmd += [flag, str(val)]
+            cmd += ["--dp-drop-doublets", "true" if c.dp_drop_doublets else "false"]
+        return cmd
 
     def annotate(self, *, dry_run: bool = False) -> None:
         c = self.config
