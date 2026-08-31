@@ -1,0 +1,217 @@
+"""Tests for dominant-pair cell QC.
+
+The scenarios mirror the cases the method is meant to separate: ambient VDJ
+from an expanded clone, a genuine doublet, and an ambiguous middle ground.
+"""
+
+import pandas as pd
+import pytest
+
+from repseq.dominant_pair import (
+    compare_with_strict,
+    dominant_pair_qc,
+    retention_by_celltype,
+    second_heavy_diagnostics,
+)
+
+
+def contig(cell, locus, umi, junction="CARX", productive="TRUE", high_conf="TRUE"):
+    return {
+        "cell_id": cell,
+        "locus": locus,
+        "umi_count": umi,
+        "junction_aa": junction,
+        "productive": productive,
+        "high_confidence": high_conf,
+        "v_call": f"{locus}V1-1*01",
+        "j_call": f"{locus}J1*01",
+    }
+
+
+def test_ambient_second_heavy_keeps_cell():
+    """120/2 UMI heavy: the 2-UMI contig is background, the cell is real."""
+    df = pd.DataFrame([
+        contig("c1", "IGH", 120, "CAR_REAL"),
+        contig("c1", "IGH", 2, "CAR_AMBIENT"),
+        contig("c1", "IGK", 80, "CQQ_REAL"),
+    ])
+    pass_df, _, stats = dominant_pair_qc(df)
+
+    assert stats.loc["c1", "dp_kept"]
+    assert stats.loc["c1", "dp_call"] == "keep_ambient_removed"
+    assert stats.loc["c1", "ambient_heavy"]
+    assert not stats.loc["c1", "doublet_candidate"]
+    # the representative receptor is the dominant pair, not the ambient contig
+    assert set(pass_df["junction_aa"]) == {"CAR_REAL", "CQQ_REAL"}
+    assert stats.loc["c1", "r_heavy"] == pytest.approx(2 / 120)
+
+
+def test_two_strong_pairs_flagged_as_doublet():
+    """45/40 heavy AND 38/32 light: two independent receptors."""
+    df = pd.DataFrame([
+        contig("c1", "IGH", 45, "CAR_A"),
+        contig("c1", "IGH", 40, "CAR_B"),
+        contig("c1", "IGK", 38, "CQQ_A"),
+        contig("c1", "IGL", 32, "CQQ_B"),
+    ])
+    _, _, stats = dominant_pair_qc(df)
+
+    assert stats.loc["c1", "doublet_candidate"]
+    assert stats.loc["c1", "dp_call"] == "doublet_candidate"
+    # flagged but retained by default -- removal is opt-in
+    assert stats.loc["c1", "dp_kept"]
+
+
+def test_doublet_dropped_when_requested():
+    df = pd.DataFrame([
+        contig("c1", "IGH", 45, "CAR_A"),
+        contig("c1", "IGH", 40, "CAR_B"),
+        contig("c1", "IGK", 38, "CQQ_A"),
+        contig("c1", "IGL", 32, "CQQ_B"),
+    ])
+    pass_df, fail_df, stats = dominant_pair_qc(df, drop_doublets=True)
+
+    assert not stats.loc["c1", "dp_kept"]
+    assert pass_df.empty
+    assert set(fail_df["dp_reason"]) == {"doublet_candidate"}
+
+
+def test_strong_extra_heavy_alone_is_not_a_doublet():
+    """A doublet needs a second pair; a lone strong heavy stays ambiguous."""
+    df = pd.DataFrame([
+        contig("c1", "IGH", 40, "CAR_A"),
+        contig("c1", "IGH", 30, "CAR_B"),
+        contig("c1", "IGK", 32, "CQQ_A"),
+    ])
+    _, _, stats = dominant_pair_qc(df)
+
+    assert not stats.loc["c1", "doublet_candidate"]
+    assert stats.loc["c1", "dp_call"] == "keep_flagged"
+    assert stats.loc["c1", "dp_kept"]
+
+
+def test_recurrent_second_heavy_is_ambient_even_when_abundant():
+    """A second heavy shared with an expanded clone is contamination, not a cell.
+
+    The extra chain would clear the ratio test on its own, but it is the primary
+    receptor of many other cells, which is what ambient VDJ looks like.
+    """
+    rows = []
+    # 12 plasma cells all carrying the same expanded heavy chain
+    for i in range(12):
+        rows.append(contig(f"pc{i}", "IGH", 200, "CAR_EXPANDED"))
+        rows.append(contig(f"pc{i}", "IGK", 150, f"CQQ_PC{i}"))
+    # a memory B cell that also picked up the expanded chain, strongly
+    rows.append(contig("mem", "IGH", 35, "CAR_MEM"))
+    rows.append(contig("mem", "IGH", 25, "CAR_EXPANDED"))
+    rows.append(contig("mem", "IGK", 28, "CQQ_MEM"))
+
+    pass_df, _, stats = dominant_pair_qc(pd.DataFrame(rows), recurrence_min_cells=10)
+
+    assert stats.loc["mem", "second_heavy_recurrent"]
+    assert stats.loc["mem", "second_heavy_recurrence_cells"] == 12
+    assert stats.loc["mem", "ambient_heavy"]
+    assert not stats.loc["mem", "doublet_candidate"]
+    kept_mem = pass_df[pass_df["cell_id"] == "mem"]
+    assert set(kept_mem["junction_aa"]) == {"CAR_MEM", "CQQ_MEM"}
+
+
+def test_non_productive_and_low_confidence_contigs_excluded():
+    df = pd.DataFrame([
+        contig("c1", "IGH", 500, "CAR_JUNK", productive="FALSE"),
+        contig("c1", "IGH", 300, "CAR_LOWCONF", high_conf="FALSE"),
+        contig("c1", "IGH", 30, "CAR_REAL"),
+        contig("c1", "IGK", 25, "CQQ_REAL"),
+    ])
+    pass_df, _, stats = dominant_pair_qc(df)
+
+    assert stats.loc["c1", "n_heavy"] == 1
+    assert stats.loc["c1", "dp_call"] == "keep"
+    assert set(pass_df["junction_aa"]) == {"CAR_REAL", "CQQ_REAL"}
+
+
+def test_missing_flag_columns_treated_as_usable():
+    """Inputs without Cell Ranger's flags must not silently empty out."""
+    df = pd.DataFrame([
+        {"cell_id": "c1", "locus": "IGH", "umi_count": 10, "junction_aa": "CAR"},
+        {"cell_id": "c1", "locus": "IGK", "umi_count": 8, "junction_aa": "CQQ"},
+    ])
+    pass_df, _, stats = dominant_pair_qc(df)
+
+    assert stats.loc["c1", "dp_call"] == "keep"
+    assert len(pass_df) == 2
+
+
+def test_orphan_heavy_handling():
+    df = pd.DataFrame([contig("c1", "IGH", 30, "CAR")])
+
+    _, _, strict = dominant_pair_qc(df)
+    assert strict.loc["c1", "dp_call"] == "no_light"
+    assert not strict.loc["c1", "dp_kept"]
+
+    _, _, loose = dominant_pair_qc(df, require_light=False)
+    assert loose.loc["c1", "dp_kept"]
+
+
+def test_missing_column_returns_input_unchanged():
+    df = pd.DataFrame([{"barcode": "c1", "locus": "IGH", "umi_count": 5}])
+    pass_df, fail_df, stats = dominant_pair_qc(df)
+
+    assert len(pass_df) == 1
+    assert fail_df.empty
+    assert stats.empty
+
+
+def test_plasma_cell_retention_gain_versus_strict():
+    """The bias this method exists to remove, measured end to end."""
+    rows = []
+    # naive B cells: clean single pairs, both methods keep them
+    for i in range(10):
+        rows.append(contig(f"nv{i}", "IGH", 30, f"CAR_NV{i}"))
+        rows.append(contig(f"nv{i}", "IGK", 25, f"CQQ_NV{i}"))
+    # plasma cells: real pair plus 1-UMI ambient heavy from the expanded clone
+    for i in range(10):
+        rows.append(contig(f"pc{i}", "IGH", 300, "CAR_EXPANDED"))
+        rows.append(contig(f"pc{i}", "IGH", 1, "CAR_LEAK"))
+        rows.append(contig(f"pc{i}", "IGK", 200, f"CQQ_PC{i}"))
+    df = pd.DataFrame(rows)
+
+    _, _, stats, strict_kept = compare_with_strict(df)
+    celltype = pd.Series(
+        {**{f"nv{i}": "Naive" for i in range(10)},
+         **{f"pc{i}": "Plasma" for i in range(10)}}
+    )
+    table = retention_by_celltype(stats, celltype, strict_kept=strict_kept)
+
+    # strict 1H1L discards every plasma cell over a 1-UMI contig
+    assert table.loc["Plasma", "strict_1H1L_retention"] == 0.0
+    assert table.loc["Plasma", "dominant_pair_retention"] == 1.0
+    # naive cells are unaffected, so the difference is specific to plasma cells
+    assert table.loc["Naive", "strict_1H1L_retention"] == 1.0
+    assert table.loc["Naive", "retention_gain"] == 0.0
+    assert table.loc["Plasma", "retention_gain"] == 1.0
+
+
+def test_second_heavy_diagnostics_summarises_multi_heavy_cells():
+    rows = []
+    for i in range(5):
+        rows.append(contig(f"c{i}", "IGH", 100, f"CAR_{i}"))
+        rows.append(contig(f"c{i}", "IGH", 2, "CAR_BG"))
+        rows.append(contig(f"c{i}", "IGK", 80, f"CQQ_{i}"))
+    rows.append(contig("clean", "IGH", 50, "CAR_C"))
+    rows.append(contig("clean", "IGK", 40, "CQQ_C"))
+
+    _, _, stats = dominant_pair_qc(pd.DataFrame(rows))
+    diag = second_heavy_diagnostics(stats)
+
+    assert diag["n_multi_heavy"] == 5
+    assert diag["umi_distribution"]["cells"].sum() == 5
+    assert diag["ratio_distribution"]["cells"].sum() == 5
+    assert diag["recurrence"].loc["second_heavy_private", "cells"] == 5
+
+
+def test_diagnostics_on_dataset_without_multi_heavy():
+    df = pd.DataFrame([contig("c1", "IGH", 10), contig("c1", "IGK", 8)])
+    _, _, stats = dominant_pair_qc(df)
+    diag = second_heavy_diagnostics(stats)
+    assert diag["n_multi_heavy"] == 0
