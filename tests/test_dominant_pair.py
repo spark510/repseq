@@ -268,3 +268,100 @@ def test_annotate_cli_accepts_dominant_pair_flags():
     assert args.cell_qc_method == "dominant_pair"
     assert args.dp_ambient_ratio == 0.15
     assert args.dp_doublet_ratio is None
+
+
+# --- reuse safety ----------------------------------------------------------
+
+def _annotate_args(**overrides):
+    from repseq.cli.annotate import parse_args
+
+    required = []
+    for flag in ("--project-id", "--run-type", "--annotator", "--top-dir",
+                 "--bool-ig", "--bool-mk", "--bool-qc", "--bool-sp",
+                 "--path-igdata", "--path-igblastn", "--path-refs",
+                 "--ig-organism", "--ig-seqtype", "--ig-vdb", "--ig-ddb",
+                 "--ig-jdb", "--bool-align-c", "--ig-cdb", "--ig-format",
+                 "--mk-10x", "--mk-format", "--path-qc-wrapper",
+                 "--path-qc-helper"):
+        required += [flag, "x"]
+    required += ["--nproc", "1"]
+    for flag, val in overrides.items():
+        required += [flag, val]
+    return parse_args(required)
+
+
+def test_fingerprint_detects_changed_cell_qc_method(tmp_path):
+    """The failure mode the fingerprint exists to stop."""
+    from repseq.cli.annotate import (
+        annotate_fingerprint, fingerprint_diff, fingerprint_hash,
+    )
+
+    src = tmp_path / "in.fasta"
+    src.write_text(">a\nACGT\n")
+
+    before = annotate_fingerprint(_annotate_args(), src)
+    after = annotate_fingerprint(
+        _annotate_args(**{"--cell-qc-method": "dominant_pair"}), src)
+
+    assert fingerprint_hash(before) != fingerprint_hash(after)
+    assert any("cell_qc_method" in line for line in fingerprint_diff(before, after))
+
+
+def test_fingerprint_detects_changed_threshold_and_reference(tmp_path):
+    from repseq.cli.annotate import annotate_fingerprint, fingerprint_hash
+
+    src = tmp_path / "in.fasta"
+    src.write_text(">a\nACGT\n")
+    base = _annotate_args(**{"--cell-qc-method": "dominant_pair"})
+
+    tweaked = _annotate_args(**{"--cell-qc-method": "dominant_pair",
+                                "--dp-ambient-ratio": "0.2"})
+    assert fingerprint_hash(annotate_fingerprint(base, src)) != \
+        fingerprint_hash(annotate_fingerprint(tweaked, src))
+
+    other_ref = _annotate_args(**{"--cell-qc-method": "dominant_pair",
+                                  "--ig-vdb": "other_reference"})
+    assert fingerprint_hash(annotate_fingerprint(base, src)) != \
+        fingerprint_hash(annotate_fingerprint(other_ref, src))
+
+
+def test_fingerprint_ignores_nproc(tmp_path):
+    """Parallelism cannot change the result, so it must not force a re-run."""
+    from repseq.cli.annotate import annotate_fingerprint, fingerprint_hash
+
+    src = tmp_path / "in.fasta"
+    src.write_text(">a\nACGT\n")
+    a = _annotate_args()
+    b = _annotate_args()
+    b.nproc = 16
+    assert fingerprint_hash(annotate_fingerprint(a, src)) == \
+        fingerprint_hash(annotate_fingerprint(b, src))
+
+
+def test_fingerprint_detects_changed_input_file(tmp_path):
+    from repseq.cli.annotate import annotate_fingerprint, fingerprint_hash
+
+    src = tmp_path / "in.fasta"
+    src.write_text(">a\nACGT\n")
+    before = fingerprint_hash(annotate_fingerprint(_annotate_args(), src))
+    src.write_text(">a\nACGT\n>b\nTTTT\n")
+    after = fingerprint_hash(annotate_fingerprint(_annotate_args(), src))
+    assert before != after
+
+
+def test_fingerprint_roundtrip_and_missing_file(tmp_path):
+    from repseq.cli.annotate import (
+        annotate_fingerprint, fingerprint_hash, read_fingerprint, write_fingerprint,
+    )
+
+    src = tmp_path / "in.fasta"
+    src.write_text(">a\nACGT\n")
+    params = annotate_fingerprint(_annotate_args(), src)
+    fp = tmp_path / "sample_annotate-params.json"
+
+    assert read_fingerprint(fp) is None          # nothing recorded yet -> re-run
+    write_fingerprint(fp, params)
+    assert read_fingerprint(fp)["hash"] == fingerprint_hash(params)
+
+    fp.write_text("not json")
+    assert read_fingerprint(fp) is None          # corrupt -> re-run, not crash

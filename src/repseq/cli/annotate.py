@@ -9,6 +9,8 @@ QC, and optional split_db. CLI flags mirror the original shell script.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import csv
 import os
 import subprocess
@@ -223,6 +225,64 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+# ---------------------------------------------------------------------------
+# Reuse safety: parameter fingerprint
+# ---------------------------------------------------------------------------
+
+# Excluded because they cannot change the CONTENT of the output. Everything
+# else -- reference paths, QC thresholds, cell_qc_method, the dp_* values --
+# is included, so altering any of them invalidates the cached result instead
+# of being silently ignored.
+FINGERPRINT_IGNORE = {"skip_existing", "nproc", "top_dir"}
+
+FINGERPRINT_SUFFIX = "_annotate-params.json"
+
+
+def annotate_fingerprint(args, input_path: Path) -> dict:
+    """Parameters that determine a sample's annotate output."""
+    params = {
+        k: (None if v is None else str(v))
+        for k, v in sorted(vars(args).items())
+        if k not in FINGERPRINT_IGNORE
+    }
+    # A changed input file makes the output just as stale as a changed flag.
+    params["_input_path"] = str(input_path)
+    try:
+        params["_input_size"] = str(input_path.stat().st_size)
+    except OSError:
+        params["_input_size"] = None
+    return params
+
+
+def fingerprint_hash(params: dict) -> str:
+    blob = json.dumps(params, sort_keys=True).encode()
+    return hashlib.sha256(blob).hexdigest()[:16]
+
+
+def fingerprint_diff(old: dict, new: dict) -> list[str]:
+    """Human-readable 'key: old -> new' lines for the parameters that changed."""
+    keys = sorted(set(old) | set(new))
+    return [
+        f"{k}: {old.get(k)!r} -> {new.get(k)!r}"
+        for k in keys if old.get(k) != new.get(k)
+    ]
+
+
+def write_fingerprint(path: Path, params: dict) -> None:
+    path.write_text(json.dumps(
+        {"hash": fingerprint_hash(params), "params": params}, indent=2, sort_keys=True
+    ) + "\n")
+
+
+def read_fingerprint(path: Path) -> dict | None:
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
 def main(argv: Iterable[str] | None = None) -> None:
     args = parse_args(argv)
     bool_ig = parse_bool(args.bool_ig)
@@ -317,11 +377,37 @@ def main(argv: Iterable[str] | None = None) -> None:
                 path_output_id / f"{sample_id}_qc-pass_light_pr.tsv",
             ]
             if all(p.exists() for p in expected):
+                # File existence alone does not make output reusable: it says
+                # nothing about the parameters that produced it. Changing
+                # cell_qc_method, a QC threshold or the IMGT reference used to
+                # leave the stale result in place, silently, and the run looked
+                # like it had honoured the new setting.
+                fp_path = path_output_id / f"{sample_id}{FINGERPRINT_SUFFIX}"
+                want = annotate_fingerprint(args, path_input_ig)
+                have = read_fingerprint(fp_path)
+
+                if have is None:
+                    reason = ("no parameter fingerprint recorded — cannot prove "
+                              "the existing output matches the current settings")
+                elif have.get("hash") != fingerprint_hash(want):
+                    changed = fingerprint_diff(have.get("params", {}), want)
+                    reason = "parameters changed: " + "; ".join(changed[:6])
+                    if len(changed) > 6:
+                        reason += f" (+{len(changed) - 6} more)"
+                else:
+                    reason = None
+
+                if reason is None:
+                    with path_log.open("a") as log_fh:
+                        log_fh.write(f"SKIP sample {sample_id}: output exists and "
+                                     f"parameters match\n")
+                    print(f"[annotate] SKIP {sample_id}: reusing existing output "
+                          f"(parameters match)", file=sys.stderr)
+                    continue
+
                 with path_log.open("a") as log_fh:
-                    log_fh.write(f"SKIP sample {sample_id}: annotate output already exists\n")
-                print(f"[annotate] SKIP {sample_id}: reusing existing output "
-                      f"(--skip-existing; parameters are NOT re-checked)", file=sys.stderr)
-                continue
+                    log_fh.write(f"RERUN sample {sample_id}: {reason}\n")
+                print(f"[annotate] RERUN {sample_id}: {reason}", file=sys.stderr)
 
         processed_idx += 1
         csv_10x = None
@@ -591,6 +677,13 @@ def main(argv: Iterable[str] | None = None) -> None:
         elif bool_sp:
             with path_log.open("a") as log_fh:
                 log_fh.write(f"- splitting db skipped ({path_input_sp} does not exist)\n")
+
+        # Record what produced this output, so the next --skip-existing run can
+        # tell a reusable result from a stale one.
+        write_fingerprint(
+            path_output_id / f"{sample_id}{FINGERPRINT_SUFFIX}",
+            annotate_fingerprint(args, path_input_ig),
+        )
 
     with path_log.open("a") as log_fh:
         log_fh.write("Finished\n")

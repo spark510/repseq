@@ -278,11 +278,13 @@ class WorkflowConfig:
     # when the samplesheet gives no demux_file. Samples without one are left
     # unsplit. Set False to demultiplex only where demux_file is explicit.
     demux_auto: bool = True
-    # Reuse a sample's existing annotate output instead of re-running it. The
-    # check is pure file existence — it has no idea the QC/MakeDb parameters
-    # changed — so any run that alters cell_qc_logic / strict_heavy / qc_col_na /
-    # annotate_c / cell_qc_method / the dp_* thresholds / the IMGT reference must
-    # set this False or the old output is silently kept.
+    # Reuse a sample's existing annotate output instead of re-running it.
+    # annotate records the parameters that produced each sample's output and
+    # re-runs the sample when they no longer match, so changing cell_qc_logic /
+    # strict_heavy / qc_col_na / annotate_c / cell_qc_method / a dp_* threshold /
+    # the IMGT reference invalidates the cached result rather than being
+    # silently ignored. Output written before fingerprinting existed has no
+    # record and is re-run once.
     annotate_skip_existing: bool = True
     run_igblast: bool = False  # run igblastn before MakeDb (set True for fresh FASTA input)
     annotate_c: bool = True   # annotate C-region (requires c_region_db)
