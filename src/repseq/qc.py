@@ -5,12 +5,18 @@ Port of old/bcr_qc.R perform_qc_seq() and split_db() logic.
 """
 
 from __future__ import annotations
+import logging
 import re
 from typing import Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
-from repseq.utils import ACGT
+from repseq.utils import ACGT, UMI_COUNT_COLUMNS, resolve_umi_counts
+
+log = logging.getLogger("repseq")
+
+# Recognized cell-level H/L logic options (c2b2 bcr_qc.R perform_qc_cell).
+_RECOGNIZED_HL = {"1H_1L", "1H_min1L", "1H", "1H_min1L_or_min1H_1L"}
 
 
 def _detect_tr_av_dv(vg: str) -> bool:
@@ -149,13 +155,22 @@ def check_chain_consistency(df: pd.DataFrame, col_v: str, col_d: str, col_j: str
 
 
 def check_none_empty(df: pd.DataFrame, cols: Sequence[str]) -> pd.Series:
-    """Check that specified columns are not empty, 'None', or 'none'."""
+    """Check that specified columns are not empty ('') or '[Nn]one'.
+
+    Mirrors R inspect: ``(tolower(x) != "none" & x != "") | is.na(x)``.
+    Rows that are NA for the column are skipped (pass).
+    """
     keep = pd.Series(True, index=df.index)
     for c in cols:
         if c not in df.columns:
             continue
-        s = df[c].astype(str).str.strip().str.lower()
-        keep &= (s != "") & (s != "none") & (s != "nan") & (~df[c].isna())
+        is_na = df[c].isna()
+        s = df[c].astype(str)
+        s_lower = s.str.lower()
+        # bad = exactly "none" (case-insensitive) or exactly empty ""
+        bad = (s_lower == "none") | (s == "")
+        # NA rows skipped (pass); only non-NA bad rows fail
+        keep &= (~bad) | is_na
     return keep
 
 
@@ -222,19 +237,24 @@ def check_nonatgc(df: pd.DataFrame, col_obsv: str, col_germ: Optional[str] = Non
         germ_s = df[col_germ].astype(str).str.upper()
         if last_pos is not None:
             germ_s = germ_s.str[:last_pos]
-        # Vectorized: count non-ATGC at positions where germline is ATGC
-        # Fall back to row-wise for the position-dependent comparison
-        def _count_nonatgc_row(obsv, germ):
+        # R behavior: drop positions where germline is non-ATGC from the
+        # observed sequence, then count non-ATGC in the remainder. The
+        # percentage denominator is the length AFTER dropping those positions.
+        def _count_denom_row(obsv, germ):
             length = min(len(obsv), len(germ))
-            return sum(1 for i in range(length) if germ[i] in ACGT and obsv[i] not in ACGT)
-        counts = pd.Series(
-            [_count_nonatgc_row(o, g) for o, g in zip(obsv_s, germ_s)],
-            index=df.index, dtype=float,
-        )
+            count = 0
+            denom = 0
+            for i in range(length):
+                if germ[i] in ACGT:
+                    denom += 1
+                    if obsv[i] not in ACGT:
+                        count += 1
+            return count, denom
+        pairs = [_count_denom_row(o, g) for o, g in zip(obsv_s, germ_s)]
+        counts = pd.Series([p[0] for p in pairs], index=df.index, dtype=float)
         if as_perc:
             denoms = pd.Series(
-                [min(len(o), len(g)) for o, g in zip(obsv_s, germ_s)],
-                index=df.index, dtype=float,
+                [p[1] for p in pairs], index=df.index, dtype=float,
             ).replace(0, np.nan)
             counts = counts / denoms * 100
     else:
@@ -402,3 +422,511 @@ def split_db(
         out["vj_npr"] = df[vj_mask & ~is_prod].copy()
 
     return out
+
+
+# ---------------------------------------------------------------------------
+# Single-cell QC
+# ---------------------------------------------------------------------------
+
+def _select_chain_contigs(chain_df, umi_foldchange_cutoff, ntop):
+    """Indices to keep for one chain of one cell.
+
+    Contigs are ranked productive-first, then by UMI descending, so a
+    non-productive contig can never outrank a productive one no matter how
+    many UMIs it carries (dandelion sorts by ``["productive", "umi_count"]``
+    for the same reason).
+
+    cutoff is None  -> legacy: keep the single top-ranked contig.
+    cutoff is set   -> keep up to ``ntop`` contigs that clear the fold-change
+                       test described below.
+    """
+    if len(chain_df) == 0:
+        return []
+    sort_cols = ["_productive", "_umi"] if "_productive" in chain_df.columns else ["_umi"]
+    ordered = chain_df.sort_values(sort_cols, ascending=False)
+    if umi_foldchange_cutoff is None:
+        return [ordered.index[0]]
+
+    # dandelion's rule (check_contigs): a contig is retained when its UMI count
+    # is at least `cutoff`-fold the LOWEST count in the chain (capped at 3),
+    # AND is at least 3 in absolute terms. Comparing against the TOP contig
+    # instead -- as this did originally -- inverts the parameter's meaning: a
+    # larger cutoff became more permissive rather than stricter, and a genuine
+    # second chain was discarded merely because the dominant one was large
+    # (e.g. UMIs [100, 49] at cutoff=2 dropped the 49). The absolute floor is
+    # what removes 1-2 UMI background contigs, which the top-relative form
+    # kept unconditionally.
+    umis = ordered["_umi"].astype(float)
+    min_umi = min(float(umis.min()), 3.0)
+    kept = []
+    for idx, umi in zip(ordered.index, umis):
+        if len(kept) >= max(1, ntop):
+            break
+        if not kept:
+            kept.append(idx)          # dominant contig always represents the chain
+            continue
+        ratio_ok = (umi / min_umi) >= umi_foldchange_cutoff if min_umi > 0 else True
+        if ratio_ok and umi >= 3:
+            kept.append(idx)
+    return kept
+
+
+def _chain_pairing_label(n_vdj: int, n_vj: int) -> str:
+    """scirpy-style chain_pairing category from heavy(VDJ)/light(VJ) counts."""
+    if n_vdj > 2 or n_vj > 2:
+        return "multichain"           # >2 of a type = allele-impossible -> doublet
+    if n_vdj >= 1 and n_vj == 0:
+        return "orphan_vdj"
+    if n_vdj == 0 and n_vj >= 1:
+        return "orphan_vj"
+    if n_vdj == 1 and n_vj == 1:
+        return "single_pair"
+    if n_vdj == 2 and n_vj == 2:
+        return "dual_full"
+    if n_vdj == 2:
+        return "extra_vdj"
+    if n_vj == 2:
+        return "extra_vj"
+    return "no_chains"
+
+
+def _second_chain_fields(chain_df: pd.DataFrame, prefix: str) -> dict:
+    """V/J/C/junction/UMI of the 2nd-highest-UMI contig of a chain (None if <2)."""
+    out = {f"{prefix}_v_call": None, f"{prefix}_j_call": None,
+           f"{prefix}_c_call": None, f"{prefix}_junction": None,
+           f"{prefix}_umi": None}
+    if len(chain_df) < 2:
+        return out
+    second = chain_df.sort_values("_umi", ascending=False).iloc[1]
+    jcol = "junction_aa" if "junction_aa" in chain_df.columns else "junction"
+    for key, col in [("v_call", "v_call"), ("j_call", "j_call"),
+                     ("c_call", "c_call"), ("junction", jcol)]:
+        if col in chain_df.columns:
+            out[f"{prefix}_{key}"] = second[col]
+    out[f"{prefix}_umi"] = float(second["_umi"])
+    return out
+
+
+def _dual_annotation(heavy: pd.DataFrame, light: pd.DataFrame) -> dict:
+    """Per-cell dual-chain annotation for the primary (kept) rows."""
+    n_vdj, n_vj = len(heavy), len(light)
+    ann = {
+        "n_vdj": n_vdj,
+        "n_vj": n_vj,
+        "chain_pairing": _chain_pairing_label(n_vdj, n_vj),
+        "is_multichain": bool(n_vdj > 2 or n_vj > 2),
+    }
+    ann.update(_second_chain_fields(heavy, "vdj2"))
+    ann.update(_second_chain_fields(light, "vj2"))
+    return ann
+
+
+def productive_ratio(
+    df: pd.DataFrame,
+    groupby: str = "sample_id",
+    col_productive: str = "productive",
+    col_locus: str = "locus",
+    by_locus: bool = False,
+) -> pd.DataFrame:
+    """Per-group productive / non-productive contig proportions.
+
+    Mirrors dandelion ``tl.productive_ratio``. ``productive`` is treated as
+    True for {T, TRUE, True, 1} (case-insensitive).
+
+    Returns columns: group[, locus], n_total, n_productive, n_nonproductive,
+    productive_ratio.
+    """
+    if groupby not in df.columns:
+        raise ValueError(f"groupby column '{groupby}' not in data")
+    work = df.copy()
+    prod = work[col_productive].astype(str).str.upper().isin({"T", "TRUE", "1", "YES"})
+    work["_prod"] = prod
+
+    keys = [groupby] + ([col_locus] if by_locus and col_locus in work.columns else [])
+    g = work.groupby(keys)
+    out = g["_prod"].agg(["size", "sum"]).reset_index()
+    out = out.rename(columns={"size": "n_total", "sum": "n_productive"})
+    out["n_productive"] = out["n_productive"].astype(int)
+    out["n_nonproductive"] = out["n_total"] - out["n_productive"]
+    out["productive_ratio"] = out["n_productive"] / out["n_total"].replace(0, np.nan)
+    rename = {groupby: "group"}
+    return out.rename(columns=rename)
+
+
+def cell_level_qc(
+    df: pd.DataFrame,
+    col_cell: str = "cell_id",
+    col_locus: str = "locus",
+    # umi_count, NOT consensus_count. consensus_count is PCR read depth;
+    # umi_count is the true molecule count. When a cell has competing contigs
+    # of the same chain the two can rank them differently, so the default
+    # decides which contig represents the cell. Both CLI entry points now
+    # pass umi_count explicitly, but the signature default is what any other
+    # caller silently inherits -- it must not disagree with them.
+    col_umi: str = "umi_count",
+    chain_type: str = "IG",
+    logic_num_hl: str = "1H_min1L",
+    strict_heavy: bool = False,
+    umi_foldchange_cutoff: Optional[float] = None,
+    ntop_heavy: int = 1,
+    ntop_light: int = 1,
+    annotate_dual: bool = False,
+    col_productive: Optional[str] = "productive",
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Cell-level QC for single-cell BCR/TCR data.
+
+    Heavy/light count logic (``logic_num_hl``, one of the four c2b2/R options):
+      * ``1H_1L``                 : exactly 1 heavy AND exactly 1 light.
+      * ``1H_min1L`` (default)    : heavy condition AND >=1 light; light trimmed to best.
+      * ``1H``                    : heavy condition only; **all** light kept (R behaviour).
+      * ``1H_min1L_or_min1H_1L``  : (exactly 1 heavy & >=1 light) OR (>=1 heavy & exactly
+                                     1 light); the >1 chain trimmed to best.
+    An **unrecognized** ``logic_num_hl`` emits a warning and the H/L check is
+    skipped (all cells pass, no trimming) — matching the R reference, instead of
+    silently behaving like ``1H_min1L``.
+
+    ``strict_heavy`` controls the "heavy condition" for ``1H_min1L`` / ``1H``:
+      * ``False`` (default, permissive): heavy ``>= 1`` — a cell with extra heavy
+        contigs is kept, collapsing to the highest-UMI heavy (recovers genuine
+        single cells whose extra heavy is ambient background).
+      * ``True`` (R-faithful): heavy ``== 1`` — cells with 2+ heavy are dropped
+        entirely (allelic exclusion: 2 productive heavy ~ doublet). Safer for
+        paired (hl/propagate) clone modes where a wrong H-L pairing corrupts results.
+    (``1H_1L`` and ``1H_min1L_or_min1H_1L`` have fixed semantics independent of this.)
+    When multiple contigs of a kept chain exist, the highest-UMI contig is kept
+    (tie-break: file order).
+
+    UMI fold-change retention (opt-in, dandelion ``check_contigs`` style)
+    --------------------------------------------------------------------
+    ``umi_foldchange_cutoff`` defaults to ``None`` -> **legacy behaviour**: keep
+    exactly the single highest-UMI contig per chain (``ntop_heavy=ntop_light=1``).
+    When set to a number (e.g. ``2``), a secondary contig of the same chain is
+    *retained* instead of dropped only if its UMI is within ``cutoff``-fold of the
+    dominant contig (i.e. ``umi >= top_umi / cutoff``), up to ``ntop_heavy`` /
+    ``ntop_light`` contigs. This keeps genuine dual-light cells while still
+    removing low-UMI background contigs.
+
+    Dual-chain annotation (opt-in, scirpy ``chain_qc`` style)
+    --------------------------------------------------------
+    ``annotate_dual=True`` (default ``False`` -> no change) adds **informational
+    columns to the kept (primary) rows** instead of silently discarding the
+    secondary chain to ``fail_df``. The primary pair (highest-UMI heavy + light)
+    is still what passes for downstream clone analysis, but the second chain is
+    *preserved as annotation* so genuine dual-IR cells are not lost, and a
+    multichain (>2 of a type = allele-impossible -> likely doublet) flag is set
+    so cells can be removed later by cross-referencing GEX doublet calls.
+
+    Columns added (per cell, on the kept rows):
+      ``n_vdj`` ``n_vj``            : productive heavy / light contig counts
+      ``chain_pairing``            : single_pair | orphan_vdj | orphan_vj |
+                                     extra_vdj | extra_vj | dual_full | multichain
+      ``is_multichain``            : n_vdj>2 or n_vj>2 (doublet candidate by allele rule)
+      ``vdj2_*`` / ``vj2_*``       : 2nd heavy / 2nd light V/J/C/junction/UMI (NaN if none)
+
+    For TCR, a cell mixing the αβ system (TRB/TRA) with the γδ system (TRD/TRG)
+    is invalid and the whole cell is failed.
+
+    Returns: (pass_df, fail_df)
+    """
+    missing = [c for c in (col_cell, col_locus) if c not in df.columns]
+    if missing:
+        # Pass everything through rather than failing the run, but say so loudly:
+        # a column-name typo here would otherwise skip cell-level QC entirely and
+        # the missing H/L pairing filter only shows up as odd counts much later.
+        log.warning(
+            "cell_level_qc skipped: column(s) %s not found in input (have: %s). "
+            "No H/L pairing filter was applied — all %d rows pass unchanged.",
+            ", ".join(missing), ", ".join(map(str, df.columns[:12])), len(df),
+        )
+        return df, pd.DataFrame(columns=df.columns)
+
+    if chain_type == "IG":
+        heavy_loci = {"IGH"}
+        light_loci = {"IGK", "IGL"}
+    else:
+        heavy_loci = {"TRB", "TRD"}
+        light_loci = {"TRA", "TRG"}
+
+    locus_upper = df[col_locus].astype(str).str.upper()
+    df = df.copy()
+    df["_is_heavy"] = locus_upper.isin(heavy_loci)
+    df["_is_light"] = locus_upper.isin(light_loci)
+    df["_locus_u"] = locus_upper
+
+    # Productivity, used to rank contigs (see _select_chain_contigs) and to
+    # count chains per cell. Without it a NON-PRODUCTIVE contig that happens to
+    # carry more UMIs than the real one becomes the cell's representative
+    # chain, corrupting every downstream clone and mutation result for that
+    # cell -- and under strict_heavy it makes a textbook single B cell look
+    # like a 2-heavy doublet and discards it outright. dandelion filters to
+    # productive first (check_contigs(productive_only=True)) and, where the two
+    # are compared, sorts by ["productive", "umi_count"] so a productive contig
+    # always outranks a non-productive one; this mirrors that.
+    # Missing/absent column -> treat everything as productive, i.e. exactly
+    # the previous behaviour, so callers whose input predates the column are
+    # unaffected.
+    if col_productive and col_productive in df.columns:
+        df["_productive"] = (
+            df[col_productive].astype(str).str.upper().isin({"T", "TRUE", "1", "YES"})
+        )
+    else:
+        df["_productive"] = True
+
+    # UMI count for tie-breaking. When no usable abundance column exists the
+    # "keep the highest-UMI contig" rule silently degrades to "keep the first
+    # row", so say it out loud rather than let an arbitrary contig represent
+    # the cell (10x output lacking Cell Ranger counts hits exactly this).
+    umi_vals, umi_src = resolve_umi_counts(df, col_umi)
+    df["_umi"] = umi_vals
+    if umi_src is None:
+        log.warning(
+            "cell_level_qc: no usable UMI/count column (looked for %s); multi-contig "
+            "cells will keep an arbitrary contig instead of the most abundant one.",
+            ", ".join(dict.fromkeys([col_umi, *UMI_COUNT_COLUMNS])),
+        )
+
+    pass_indices: list = []
+    fail_indices: list = []
+    dual_annot: dict = {}   # cell_id -> annotation dict (only if annotate_dual)
+
+    unrecognized = logic_num_hl not in _RECOGNIZED_HL
+    if unrecognized:
+        log.warning(
+            "Unrecognized logic_num_hl=%r; H/L count check skipped (all cells "
+            "pass, no trimming), matching the R reference. Valid options: %s",
+            logic_num_hl, ", ".join(sorted(_RECOGNIZED_HL)),
+        )
+
+    for cell_id, cell_df in df.groupby(col_cell, sort=False):
+        # TCR αβ/γδ mixing. A TRD contig alongside a TRA/TRB pair is NOT a
+        # doublet: TRB and TRD rearrange at the same developmental stage and
+        # TRD V genes show allelic inclusion, so an αβ T cell can genuinely
+        # also carry a productive TRD chain (dandelion documents exactly this
+        # and classes TRB+TRD together as its "VDJ" group, surfacing the case
+        # as an "-exception" chain status rather than failing the cell).
+        # Failing the whole cell here threw away the perfectly good αβ pair to
+        # get rid of the TRD contig. Drop only the extra γδ contigs when a
+        # usable αβ pair is present; fail the cell only when the two systems
+        # genuinely conflict (both sides pair up).
+        if chain_type != "IG":
+            loci = set(cell_df["_locus_u"])
+            ab, gd = loci & {"TRB", "TRA"}, loci & {"TRD", "TRG"}
+            if ab and gd:
+                ab_paired = {"TRB", "TRA"} <= loci
+                gd_paired = {"TRD", "TRG"} <= loci
+                if ab_paired and not gd_paired:
+                    drop = cell_df.index[cell_df["_locus_u"].isin({"TRD", "TRG"})]
+                    fail_indices.extend(drop.tolist())
+                    cell_df = cell_df.drop(index=drop)
+                elif gd_paired and not ab_paired:
+                    drop = cell_df.index[cell_df["_locus_u"].isin({"TRA", "TRB"})]
+                    fail_indices.extend(drop.tolist())
+                    cell_df = cell_df.drop(index=drop)
+                else:
+                    fail_indices.extend(cell_df.index.tolist())
+                    continue
+
+        # Count only PRODUCTIVE contigs toward the per-cell chain tally. A
+        # non-productive contig is not a functional chain, so counting it makes
+        # a normal single cell look like a 2-heavy doublet (and, under
+        # strict_heavy, get discarded).
+        usable = cell_df[cell_df["_productive"]]
+        nonproductive_idx = cell_df.index.difference(usable.index)
+        heavy = usable[usable["_is_heavy"]]
+        light = usable[usable["_is_light"]]
+        n_h, n_l = len(heavy), len(light)
+        if len(nonproductive_idx):
+            fail_indices.extend(nonproductive_idx.tolist())
+            cell_df = usable
+
+        # Unrecognized logic -> skip the H/L check, keep every contig (R: pass all).
+        if unrecognized:
+            pass_indices.extend(cell_df.index.tolist())
+            if annotate_dual:
+                dual_annot[cell_id] = _dual_annotation(heavy, light)
+            continue
+
+        # Heavy condition: strict_heavy -> exactly 1 (R), else >=1 (permissive).
+        heavy_ok = (n_h == 1) if strict_heavy else (n_h >= 1)
+        if logic_num_hl == "1H_1L":
+            ok = n_h == 1 and n_l == 1
+        elif logic_num_hl == "1H_min1L":
+            ok = heavy_ok and n_l >= 1
+        elif logic_num_hl == "1H":
+            ok = heavy_ok
+        else:  # "1H_min1L_or_min1H_1L" (R: fixed semantics)
+            ok = (n_h == 1 and n_l >= 1) or (n_h >= 1 and n_l == 1)
+
+        if not ok:
+            fail_indices.extend(cell_df.index.tolist())
+            continue
+
+        # Keep dominant heavy; for "1H" keep ALL light (R), else trim light to best.
+        keep = list(_select_chain_contigs(heavy, umi_foldchange_cutoff, ntop_heavy))
+        if logic_num_hl == "1H":
+            keep += light.index.tolist()
+        else:
+            keep += _select_chain_contigs(light, umi_foldchange_cutoff, ntop_light)
+        pass_indices.extend(keep)
+        fail_indices.extend(cell_df.index.difference(keep).tolist())
+
+        if annotate_dual:
+            dual_annot[cell_id] = _dual_annotation(heavy, light)
+
+    drop_cols = ["_is_heavy", "_is_light", "_umi", "_locus_u", "_productive"]
+    pass_df = df.loc[pass_indices].drop(columns=drop_cols)
+    fail_df = df.loc[fail_indices].drop(columns=drop_cols)
+
+    if annotate_dual and dual_annot:
+        annot_df = pd.DataFrame.from_dict(dual_annot, orient="index")
+        attach = annot_df.reindex(pass_df[col_cell].values)
+        attach.index = pass_df.index
+        for c in attach.columns:
+            pass_df[c] = attach[c]
+
+    return pass_df, fail_df
+
+
+def check_cross_sample_contamination(
+    dfs: dict[str, pd.DataFrame],
+    col_seq: str = "sequence_alignment",
+    col_umi: str = "sequence_id",
+) -> pd.DataFrame:
+    """Pairwise overlap between samples in (UMI, sequence) identity.
+
+    A UMI is a random barcode attached per molecule during library prep, and
+    separate samples are separate preps, so the same UMI landing on the same
+    sequence in two samples is not a coincidence to be expected: it means one
+    physical molecule was counted in both. That is index hopping or handling
+    contamination, and it inflates apparent cross-sample clone sharing.
+
+    Sequence identity alone proves nothing -- the same donor genuinely carries
+    the same clone in several tissues -- which is why the UMI is the
+    discriminator.
+
+    ``col_umi`` must name the UMI **barcode**, not a read count. pRESTO writes
+    the barcode as the consensus sequence_id, which is this default. Passing a
+    count column (consensus_count) silently tests something else entirely: two
+    samples sharing a sequence at the same read depth.
+
+    Args:
+        dfs: {sample_id: DataFrame}
+
+    Returns:
+        Pairwise overlap counts, empty when clean.
+    """
+    # Build (umi, seq) fingerprint per sample
+    umi_col = None
+    for alt in [col_umi, "sequence_id", "umis", "consensus_count"]:
+        if any(alt in df.columns for df in dfs.values()):
+            umi_col = alt
+            break
+
+    sample_keys: dict[str, set] = {}
+    for sample_id, df in dfs.items():
+        keys = set()
+        seq_s = df[col_seq].astype(str)
+        umi_s = df[umi_col].astype(str) if umi_col and umi_col in df.columns else pd.Series("", index=df.index)
+        for seq, umi in zip(seq_s, umi_s):
+            if seq and seq not in ("nan", ""):
+                keys.add((umi, seq))
+        sample_keys[sample_id] = keys
+
+    results = []
+    sample_list = sorted(sample_keys.keys())
+    for i in range(len(sample_list)):
+        for j in range(i + 1, len(sample_list)):
+            s1, s2 = sample_list[i], sample_list[j]
+            shared = sample_keys[s1] & sample_keys[s2]
+            if shared:
+                results.append({
+                    "sample_1": s1,
+                    "sample_2": s2,
+                    "n_shared": len(shared),
+                    "pct_of_s1": round(len(shared) / max(len(sample_keys[s1]), 1) * 100, 2),
+                    "pct_of_s2": round(len(shared) / max(len(sample_keys[s2]), 1) * 100, 2),
+                })
+
+    return pd.DataFrame(results)
+
+
+def drop_contaminant_minor_copies(
+    dfs: dict[str, pd.DataFrame],
+    col_seq: str = "sequence_alignment",
+    col_umi: str = "sequence_id",
+    col_reads: str = "consensus_count",
+    min_ratio: float = 10.0,
+) -> tuple[dict[str, pd.DataFrame], pd.DataFrame]:
+    """Drop the lesser-supported copy of each cross-sample (UMI, sequence) pair.
+
+    When one molecule shows up in two samples, only one of them actually held
+    it. The read counts say which: the source sample carries the molecule at
+    full depth while the receiving sample sees a trace, because index hopping
+    moves very little material. Keeping the trace copy would count a molecule in
+    a sample it was never in, which is exactly the error that fabricates
+    cross-tissue clone sharing.
+
+    Only pairs where the larger read count is at least ``min_ratio`` times the
+    smaller are resolved; anything closer than that is left alone in both
+    samples, since the evidence does not say which side is real. A pair with no
+    usable read counts is likewise left alone.
+
+    Returns ``(dfs_without_minor_copies, dropped_rows)``. ``dropped_rows``
+    records what was removed and why, so the decision stays auditable.
+    """
+    keys: dict[str, pd.Series] = {}
+    for sample_id, df in dfs.items():
+        if col_seq not in df.columns or col_umi not in df.columns:
+            log.warning(
+                "drop_contaminant_minor_copies: %s lacks %s/%s; skipping",
+                sample_id, col_umi, col_seq,
+            )
+            return dfs, pd.DataFrame()
+        keys[sample_id] = df[col_umi].astype(str) + "|" + df[col_seq].astype(str)
+
+    drop_idx: dict[str, set] = {s: set() for s in dfs}
+    records: list[dict] = []
+    samples = sorted(dfs)
+
+    for i, s1 in enumerate(samples):
+        for s2 in samples[i + 1:]:
+            shared = set(keys[s1]) & set(keys[s2])
+            if not shared:
+                continue
+            m1 = dfs[s1][keys[s1].isin(shared)]
+            m2 = dfs[s2][keys[s2].isin(shared)]
+            k1 = keys[s1][m1.index]
+            k2 = keys[s2][m2.index]
+            r2 = dict(zip(k2, m2.index))
+            for idx1, key in zip(m1.index, k1):
+                idx2 = r2.get(key)
+                if idx2 is None:
+                    continue
+                try:
+                    n1 = float(dfs[s1].at[idx1, col_reads])
+                    n2 = float(dfs[s2].at[idx2, col_reads])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                hi, lo = max(n1, n2), min(n1, n2)
+                if lo <= 0 or hi / lo < min_ratio:
+                    continue          # too close to call; keep both
+                loser, loser_idx = (s1, idx1) if n1 < n2 else (s2, idx2)
+                winner = s2 if loser == s1 else s1
+                drop_idx[loser].add(loser_idx)
+                records.append({
+                    "dropped_from": loser, "kept_in": winner,
+                    "umi": str(key).split("|", 1)[0],
+                    "reads_dropped": lo, "reads_kept": hi,
+                    "ratio": round(hi / lo, 1),
+                })
+
+    out = {
+        s: (df.drop(index=list(drop_idx[s])) if drop_idx[s] else df)
+        for s, df in dfs.items()
+    }
+    n = sum(len(v) for v in drop_idx.values())
+    if n:
+        log.info("cross-sample contamination: dropped %d minor copies "
+                 "(read ratio >= %g)", n, min_ratio)
+    return out, pd.DataFrame(records)
+
