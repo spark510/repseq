@@ -876,6 +876,7 @@ def run_tigger(
     find_unmutated: bool = True,
     genotype_method: str = "frequency",   # "frequency" | "bayesian"
     min_seqs_novel: int = MIN_SEQS_FOR_NOVEL,
+    germline_min: int = NOVEL_GERMLINE_MIN,
     snp_freq_min: float = NOVEL_SNP_FREQ_MIN,
     snp_freq_max: float = NOVEL_SNP_FREQ_MAX,
     min_freq_genotype: float = GENOTYPE_MIN_FREQ,
@@ -908,6 +909,7 @@ def run_tigger(
             df, refs,
             col_v=col_v, col_seq=col_seq, col_germ=col_germ,
             min_seqs=min_seqs_novel,
+            germline_min=germline_min,
             snp_freq_min=snp_freq_min,
             snp_freq_max=snp_freq_max,
             unmutated_max=unmutated_max,

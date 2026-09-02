@@ -302,6 +302,13 @@ class WorkflowConfig:
     # which also reports k_diff -- how decisively the winning zygosity model
     # beat the next one, so a marginal call is visible rather than implied).
     tigger_genotype_method: str = "frequency"
+    # Novel-allele inference. Off by default: it is the step that can put a
+    # name in v_call_genotyped that no stock reference carries, so it only
+    # makes sense once the genotype germline set reaches create_germlines
+    # (it does -- see _germline_v_reference).
+    tigger_find_novel: bool = False
+    tigger_novel_germline_min: int = 50   # sequences before a germline is examined
+    tigger_novel_min_seqs: int = 50       # sequences that must carry the candidate
     # Cross-sample contamination: BCRs sharing both a UMI and a sequence across
     # samples are one molecule counted twice. "drop_minor" removes the trace
     # copy (the sample whose read support is contamination_min_ratio-fold
@@ -2014,6 +2021,9 @@ class BCRWorkflow:
             "--findUnmutated",
             "TRUE" if c.tigger_find_unmutated else "FALSE",
             "--genotypeMethod", c.tigger_genotype_method,
+            "--findNovel", "TRUE" if c.tigger_find_novel else "FALSE",
+            "--germlineMin", str(c.tigger_novel_germline_min),
+            "--minSeqsNovel", str(c.tigger_novel_min_seqs),
         ]
         self._run_cmd(cmd, dry_run=dry_run)
 

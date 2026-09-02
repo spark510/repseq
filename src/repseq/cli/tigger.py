@@ -15,6 +15,7 @@ import logging
 import json
 from pathlib import Path
 
+from repseq.tigger import MIN_SEQS_FOR_NOVEL, NOVEL_GERMLINE_MIN
 from repseq.utils import parse_bool
 
 log = logging.getLogger("repseq")
@@ -37,8 +38,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="Boolean (TRUE/FALSE). Run novel allele detection. "
                              "Default FALSE matches the R pipeline (bcr_tigger.R "
                              "infers genotype without novel alleles, novelDf=NA).")
-    parser.add_argument("--minSeqsNovel", dest="min_seqs_novel", type=int, default=5,
+    parser.add_argument("--germlineMin", dest="germline_min", type=int,
+                        default=NOVEL_GERMLINE_MIN,
+                        help="Sequences that must be assigned to a germline before "
+                             "it is examined for a novel allele. tigger's default is "
+                             "200, which never examines a low-usage IGHV -- the genes "
+                             "IMGT covers worst.")
+    parser.add_argument("--minSeqsNovel", dest="min_seqs_novel", type=int,
+                        default=MIN_SEQS_FOR_NOVEL,
                         help="Min unmutated sequences to support a novel allele (default: 5).")
+    # Unused by the regression test that findNovelAlleles now runs; kept so
+    # existing call sites do not break.
     parser.add_argument("--snpFreqMin", dest="snp_freq_min", type=float, default=0.25,
                         help="Min SNP frequency to call a novel allele (default: 0.25).")
     parser.add_argument("--snpFreqMax", dest="snp_freq_max", type=float, default=0.75,
@@ -112,6 +122,7 @@ def run_python_engine(args: argparse.Namespace) -> None:
                 min_seqs_novel=args.min_seqs_novel,
                 snp_freq_min=args.snp_freq_min,
                 snp_freq_max=args.snp_freq_max,
+                germline_min=args.germline_min,
                 min_freq_genotype=args.min_freq_genotype,
                 unmutated_max=args.unmutated_max,
                 find_unmutated=parse_bool(args.find_unmutated),
