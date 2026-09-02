@@ -365,3 +365,47 @@ def test_fingerprint_roundtrip_and_missing_file(tmp_path):
 
     fp.write_text("not json")
     assert read_fingerprint(fp) is None          # corrupt -> re-run, not crash
+
+
+# --- annotate input selection ----------------------------------------------
+
+def test_annotate_input_does_not_depend_on_what_is_on_disk(tmp_path):
+    """Regression: the CSV is written before pRESTO runs.
+
+    Choosing by file existence made a fresh run fall back to the unfiltered
+    FASTA while a re-run of the same config picked the atleast-2 subset, so the
+    same config analysed a different set of sequences depending on whether the
+    run had been executed before.
+    """
+    from repseq.cli.pipeline import WorkflowConfig, BCRWorkflow
+
+    cfg = WorkflowConfig()
+    cfg.dataset_root = tmp_path
+    cfg.run_id = "r"
+    wf = BCRWorkflow(cfg)
+    row = {"sample_id": "S1"}
+
+    before = wf._annotate_csv_row(row, "fastq")
+
+    # Materialise both candidate files, as a completed preprocess would.
+    presto = cfg.data_dir() / "presto" / "S1"
+    presto.mkdir(parents=True, exist_ok=True)
+    (presto / "S1-final_collapse-unique.fasta").write_text(">a\nACGT\n")
+    (presto / "S1-final_collapse-unique_atleast-2.fasta").write_text(">a\nACGT\n")
+
+    assert wf._annotate_csv_row(row, "fastq") == before
+
+
+def test_presto_min_reads_selects_the_input():
+    from repseq.cli.pipeline import WorkflowConfig, BCRWorkflow
+
+    cfg = WorkflowConfig()
+    assert cfg.presto_min_reads == 2
+    row = {"sample_id": "S1"}
+
+    path = BCRWorkflow(cfg)._annotate_csv_row(row, "fastq")[1]
+    assert path.endswith("S1-final_collapse-unique_atleast-2.fasta")
+
+    cfg.presto_min_reads = 1
+    path = BCRWorkflow(cfg)._annotate_csv_row(row, "fastq")[1]
+    assert path.endswith("S1-final_collapse-unique.fasta")

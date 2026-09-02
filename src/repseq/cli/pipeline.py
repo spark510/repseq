@@ -286,6 +286,12 @@ class WorkflowConfig:
     # silently ignored. Output written before fingerprinting existed has no
     # record and is re-run once.
     annotate_skip_existing: bool = True
+    # Minimum reads backing a UMI consensus for it to reach annotation. pRESTO
+    # writes both the full set and an "_atleast-2" subset; 2 drops singleton-UMI
+    # consensus sequences, which carry uncorrected sequencing error because a
+    # single read has nothing to be corrected against. Set 1 to annotate every
+    # consensus sequence instead.
+    presto_min_reads: int = 2
     run_igblast: bool = False  # run igblastn before MakeDb (set True for fresh FASTA input)
     annotate_c: bool = True   # annotate C-region (requires c_region_db)
     # TIgGER personalized V-gene genotyping. Its novel-allele test needs enough
@@ -803,13 +809,21 @@ class BCRWorkflow:
 
         if eff_type == "fastq":
             # pRESTO has not run yet when this CSV is written; name the output it
-            # will produce (annotate runs after preprocess). Prefer the
-            # duplicate-filtered file when a previous run already made one.
+            # will produce (annotate runs after preprocess).
+            #
+            # The file is chosen from config, NOT from what happens to be on
+            # disk. Testing existence here made the choice depend on whether the
+            # run had been executed before: this CSV is written before
+            # preprocess, so a fresh run never saw the atleast-2 file and
+            # silently fell back to the unfiltered one, while a re-run of the
+            # same config picked atleast-2 and analysed a different (5x smaller)
+            # set of sequences.
             presto_dir = c.data_dir() / "presto" / sample_id
-            fasta_atleast2 = presto_dir / f"{sample_id}-final_collapse-unique_atleast-2.fasta"
-            fasta_unique = presto_dir / f"{sample_id}-final_collapse-unique.fasta"
-            fasta_path = fasta_atleast2 if fasta_atleast2.exists() else fasta_unique
-            return [sample_id, str(fasta_path), eff_type, ""]
+            if c.presto_min_reads > 1:
+                name = f"{sample_id}-final_collapse-unique_atleast-{c.presto_min_reads}.fasta"
+            else:
+                name = f"{sample_id}-final_collapse-unique.fasta"
+            return [sample_id, str(presto_dir / name), eff_type, ""]
 
         fn = row.get("filename", "")
         if input_type_spec(eff_type).uses_10x_annotations:
