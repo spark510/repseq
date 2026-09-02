@@ -134,3 +134,72 @@ def test_pipeline_forwards_bayesian_and_find_unmutated():
     cmd = _tigger_cmd(cfg)
     assert cmd[cmd.index("--genotypeMethod") + 1] == "bayesian"
     assert cmd[cmd.index("--findUnmutated") + 1] == "FALSE"
+
+
+# --- run_tigger robustness --------------------------------------------------
+
+def test_summary_survives_a_missing_v_call():
+    """Regression: the reassigned-count line raised on a NaN v_call.
+
+    It runs after every step, so the whole tigger stage died once the work was
+    already done.
+    """
+    import numpy as np
+    import pandas as pd
+    from repseq.tigger import run_tigger
+
+    df = pd.DataFrame({
+        "v_call": ["IGHV1-2*02", np.nan],
+        "sequence_alignment": ["ACGT" * 20, "ACGT" * 20],
+        "germline_alignment": ["ACGT" * 20, "ACGT" * 20],
+    })
+    refs_path = None
+    import tempfile, pathlib
+    with tempfile.TemporaryDirectory() as d:
+        refs_path = pathlib.Path(d) / "v.fasta"
+        refs_path.write_text(">IGHV1-2*02\n" + "ACGT" * 20 + "\n")
+        out, _, _, _ = run_tigger(df, refs_path)      # must not raise
+    assert len(out) == 2
+
+
+def test_novel_alleles_are_offered_to_genotyping():
+    """A novel allele has to reach v_call or it can never be genotyped.
+
+    IgBLAST never assigns a name tigger just invented, and genotyping reads
+    names out of v_call, so without this find_novel changes nothing.
+    """
+    import pandas as pd
+    from repseq.tigger import _collect_genotype_calls
+
+    refs = {"IGHV1-2*02": "ACGT" * 20, "IGHV1-2*02_G1A": "TCGT" + "ACGT" * 19}
+    df = pd.DataFrame({
+        "v_call": ["IGHV1-2*02,IGHV1-2*02_G1A"],
+        "sequence_alignment": ["TCGT" + "ACGT" * 19],
+        "germline_alignment": ["TCGT" + "ACGT" * 19],
+    })
+    calls = _collect_genotype_calls(
+        df, refs, "v_call", "sequence_alignment", "germline_alignment", 0, True
+    )
+    assert calls == [["IGHV1-2*02_G1A"]], "the exactly-matching novel allele wins"
+
+
+def test_merged_germline_file_is_not_reingested(tmp_path):
+    """Regression: the merged file was written into the directory it globs."""
+    from repseq.cli.pipeline import WorkflowConfig, BCRWorkflow
+
+    cfg = WorkflowConfig()
+    cfg.dataset_root = tmp_path
+    cfg.run_id = "r"
+    tig = cfg.data_dir() / "tigger"
+    tig.mkdir(parents=True, exist_ok=True)
+    (tig / "genotype_v_heavy_A.fasta").write_text(">IGHV1-2*02\nACGT\n")
+    (tig / "genotype_v_heavy_B.fasta").write_text(">IGHV3-23*01\nTTTT\n")
+
+    wf = BCRWorkflow(cfg)
+    first = wf._germline_v_reference()
+    assert first.name == "genotype_v_heavy_merged.fasta"
+
+    from repseq.tigger import _load_imgt_references
+    before = _load_imgt_references(first)
+    assert wf._germline_v_reference().name == first.name
+    assert _load_imgt_references(first) == before, "re-run must be idempotent"

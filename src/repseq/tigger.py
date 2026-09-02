@@ -915,6 +915,19 @@ def run_tigger(
             unmutated_max=unmutated_max,
         )
         refs.update(novel_alleles)
+        if novel_alleles:
+            # Genotyping reads allele names out of v_call, so a novel allele --
+            # a name IgBLAST never assigned -- can never be considered, and
+            # find_novel would change nothing at all. tigger appends the novel
+            # name to the call of every sequence assigned to the germline it was
+            # derived from, letting the unmutated test choose between the two.
+            df = df.copy()
+            calls = df[col_v].astype(str)
+            for novel_name in novel_alleles:
+                parent = novel_name.split("_")[0]
+                hit = calls.str.contains(parent, regex=False)
+                calls = calls.mask(hit, calls + "," + novel_name)
+            df[col_v] = calls
         log.info("[tigger] found %d novel alleles", len(novel_alleles))
 
     genotype_table = pd.DataFrame()
@@ -944,7 +957,10 @@ def run_tigger(
     )
 
     # Summary stats
-    changed = (df_out["v_call_genotyped"] != df_out[col_v].apply(_primary_allele)).sum()
+    changed = (
+        df_out["v_call_genotyped"].astype(str)
+        != df_out[col_v].astype(str).apply(_primary_allele)
+    ).sum()
     log.info("[tigger] reassigned %d / %d sequences", changed, len(df_out))
 
     return df_out, genotype, novel_alleles, genotype_table

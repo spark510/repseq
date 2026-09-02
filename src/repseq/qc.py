@@ -820,7 +820,10 @@ def check_cross_sample_contamination(
     # sequence alone -- which the same donor shares across tissues by design, so
     # it reports genuine biology as contamination.
     umi_col = None
-    for alt in [col_umi, "sequence_id", "umis", "consensus_count"]:
+    # consensus_count is deliberately not a fallback: it is a read depth, and
+    # using it here silently tests "same sequence at the same depth" instead of
+    # "same molecule", which reports shared clones as contamination.
+    for alt in [col_umi, "sequence_id", "umis"]:
         if alt and all(alt in df.columns for df in dfs.values()):
             umi_col = alt
             break
@@ -829,7 +832,7 @@ def check_cross_sample_contamination(
             "check_cross_sample_contamination: no UMI column present in every "
             "sample (looked for %s); cannot distinguish a shared molecule from "
             "a shared clone, so no comparison was made",
-            ", ".join(dict.fromkeys([col_umi, "sequence_id", "umis", "consensus_count"])),
+            ", ".join(dict.fromkeys([col_umi, "sequence_id", "umis"])),
         )
         return pd.DataFrame()
 

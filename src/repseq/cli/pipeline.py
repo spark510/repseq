@@ -1142,11 +1142,35 @@ class BCRWorkflow:
             return
 
         dropped.to_csv(c.aux_dir() / "contamination_dropped.csv", index=False)
+
+        # Removing the rows from _qc-pass.tsv alone changes nothing: the bridge
+        # into tigger reads the per-chain splits (_qc-pass_heavy_pr.tsv and
+        # friends) that annotate wrote from the uncleaned table, so the rows
+        # survive into the analysis while the log claims they were removed.
+        # Drop the identified (UMI, sequence) pairs from every qc-pass file.
+        n_rows = 0
         for name, df in cleaned.items():
-            if len(df) != len(dfs[name]):
-                df.to_csv(by_name[name], sep="\t", index=False)
-        log.info("[contamination] removed %d trace copies -> %s",
-                 len(dropped), c.aux_dir() / "contamination_dropped.csv")
+            gone = set(dfs[name].index) - set(df.index)
+            if not gone:
+                continue
+            key = dfs[name].loc[sorted(gone)].apply(
+                lambda r: f"{r['sequence_id']}|{r['sequence_alignment']}", axis=1
+            )
+            keys = set(key)
+            for path in sorted(by_name[name].parent.glob(f"{name}_qc-pass*.tsv")):
+                t = pd.read_csv(path, sep="\t", low_memory=False)
+                if t.empty or "sequence_id" not in t.columns:
+                    continue
+                mask = (
+                    t["sequence_id"].astype(str) + "|"
+                    + t["sequence_alignment"].astype(str)
+                ).isin(keys)
+                if mask.any():
+                    t[~mask].to_csv(path, sep="\t", index=False)
+                    n_rows += int(mask.sum())
+        log.info("[contamination] removed %d trace copies (%d rows across the "
+                 "qc-pass tables) -> %s", len(dropped), n_rows,
+                 c.aux_dir() / "contamination_dropped.csv")
 
     def _bridge_annotate_to_tigger(self) -> None:
         """After annotate: concat per-sample TSVs by subject, generate tigger input CSV."""
@@ -2171,8 +2195,11 @@ class BCRWorkflow:
         if not c.run_tigger:
             return stock
         mode = "heavy"
+        # Exclude the merged file this function writes, or a re-run folds its
+        # own previous output back in as though it were another subject.
         candidates = sorted(
-            (c.data_dir() / "tigger").glob(f"genotype_v_{mode}_*.fasta")
+            f for f in (c.data_dir() / "tigger").glob(f"genotype_v_{mode}_*.fasta")
+            if f.name != f"genotype_v_{mode}_merged.fasta"
         )
         if not candidates:
             log.warning(
