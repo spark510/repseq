@@ -679,7 +679,7 @@ def reassign_alleles(
 
     # Full allele names per genotype gene, resolved against the reference.
     allowed_by_gene = {
-        gene: [_resolve_allele_name(gene, a, refs) for a in alleles]
+        gene: [n for a in alleles for n in _resolve_allele_names(gene, a, refs)]
         for gene, alleles in genotype.items()
     }
 
@@ -688,7 +688,12 @@ def reassign_alleles(
         primary = _primary_allele(v_orig)
         gene = _strip_allele(primary)
 
-        allowed = allowed_by_gene.get(gene)
+        # Genotype keys have the D stripped (that is how genotyping groups
+        # paralogs), so look up under the stripped name -- but keep the
+        # original gene's D status for the boundary rule below.
+        allowed = allowed_by_gene.get(gene) or allowed_by_gene.get(
+            _strip_d_allele(gene)
+        )
 
         # --- Gene absent from the genotype.
         #
@@ -703,50 +708,72 @@ def reassign_alleles(
             v_genotyped.append(v_orig)
             continue
 
-        # --- Homozygous gene: assign by name, no sequence comparison (R does
-        # the same; there is only one candidate, so distance cannot decide).
-        if len(allowed) == 1:
-            v_genotyped.append(allowed[0])
-            continue
 
-        # --- Heterozygous gene: nearest allele among that gene's genotype
-        # alleles, ties reported comma-joined. Note this runs even when the
-        # original call is already in the genotype, because a tie must still be
-        # reported as a tie -- short-circuiting on the original call hid ties
-        # that R reports (e.g. IGHV3-30*04,IGHV3-30*18).
+
+        # --- Never reassign across the IMGT "D" boundary.
+        #
+        # IGHV3-64 and IGHV3-64D are separate genes at duplicated loci, not
+        # alleles of one another. Genotyping files them under one key, so a
+        # genotype of ["09"] resolving only to IGHV3-64D*09 would drag every
+        # IGHV3-64*01/*05/*07 sequence onto a different gene's germline: 52
+        # sequences here, each landing further from its own germline than the
+        # call IgBLAST gave it. When no candidate shares the original's D
+        # status, the genotype has nothing to say about this sequence.
+        want_d = _has_d_suffix(gene)
+        same_locus = [a for a in allowed if _has_d_suffix(_strip_allele(a)) == want_d]
+        if not same_locus:
+            v_genotyped.append(v_orig)
+            continue
+        # A cross-locus name whose sequence is identical to one already kept is
+        # not a move to another gene -- there is nothing to move. Keep it so the
+        # pair is reported together, since no read can tell the two apart.
+        kept_seqs = {refs[a] for a in same_locus if a in refs}
+        same_locus += [
+            a for a in allowed
+            if a not in same_locus and a in refs and refs[a] in kept_seqs
+        ]
+
+        # --- Nearest allele among that gene's genotype alleles, ties reported
+        # comma-joined. This runs even when the original call is already in the
+        # genotype, because a tie must still be reported as a tie --
+        # short-circuiting on the original call hid ties that R reports.
         seq = str(row[col_seq])
-        v_genotyped.append(_best_matching_allele(seq, allowed, refs))
+        v_genotyped.append(_best_matching_allele(seq, same_locus, refs))
 
     out["v_call_genotyped"] = v_genotyped
     return out
 
 
-def _resolve_allele_name(gene: str, allele: str, refs: dict[str, str]) -> str:
-    """Rebuild a full allele name that actually exists in the reference.
+def _resolve_allele_names(gene: str, allele: str, refs: dict[str, str]) -> list[str]:
+    """Reference names for a genotype entry -- every form that exists.
 
     Genotyping groups IMGT "D" paralogs onto the canonical gene (tigger's
     getAllele(strip_d=TRUE)), so the genotype for IGHV3-64D*09 is stored under
-    gene IGHV3-64. Pasting the gene and allele back together then invents
-    "IGHV3-64*09", which is not a germline name: CreateGermlines cannot build a
-    germline for it and fails the sequence. On this dataset that silently lost
-    all 70 sequences carrying it.
+    gene IGHV3-64. Pasting the gene and allele back together invents
+    "IGHV3-64*09", which is not a germline name: no germline can be built for
+    it and the sequence fails silently.
 
-    So prefer the plain name, fall back to the D-paralog, and only invent a name
-    when neither exists -- saying so, since it will fail downstream.
+    Both forms are returned when both exist, not just the first. IGHV3-23*01
+    and IGHV3-23D*01 hold identical sequences, so nothing in the data can say
+    which locus a read came from; naming one of them asserts something
+    unknowable, and the distance test then reports the tie as a tie -- which is
+    what tigger and dandelion do.
     """
     if "*" in allele:
-        return allele
-    plain = f"{gene}*{allele}"
-    if plain in refs:
-        return plain
-    with_d = f"{gene}D*{allele}"
-    if with_d in refs:
-        return with_d
-    log.warning(
-        "genotype allele %s is not in the V reference (nor %s); germline "
-        "reconstruction will fail for sequences assigned to it", plain, with_d,
-    )
-    return plain
+        return [allele]
+    names = [n for n in (f"{gene}*{allele}", f"{gene}D*{allele}") if n in refs]
+    if not names:
+        log.warning(
+            "genotype allele %s*%s is not in the V reference (nor its D form); "
+            "germline reconstruction will fail for sequences assigned to it",
+            gene, allele,
+        )
+        return [f"{gene}*{allele}"]
+    return names
+
+
+def _has_d_suffix(gene: str) -> bool:
+    return bool(re.search(r"(?<=\d)D$", gene))
 
 
 # Positions ignored when comparing a sequence to a germline, matching
@@ -801,6 +828,29 @@ def _best_matching_allele(
             best_alleles.append(allele)
 
     return ",".join(best_alleles) if best_alleles else allowed[0]
+
+
+def _offer_novel_alleles(
+    df: pd.DataFrame, novel_alleles: dict[str, str], col_v: str
+) -> pd.DataFrame:
+    """Add each novel allele to the calls of sequences from its parent germline.
+
+    Ports the loop tigger runs inside inferGenotype. The novel name is appended
+    rather than substituted, so the unmutated test still gets to choose between
+    the reference allele and the inferred one; whichever the sequence matches
+    exactly is the one that votes.
+
+    The parent is the part of the name before the substitution suffix, which is
+    how find_novel_alleles builds it (IGHV1-2*02_G123A -> IGHV1-2*02).
+    """
+    out = df.copy()
+    calls = out[col_v].astype(str)
+    for novel_name in novel_alleles:
+        parent = novel_name.split("_", 1)[0]
+        hit = calls.str.contains(parent, regex=False)
+        calls = calls.mask(hit, calls + "," + novel_name)
+    out[col_v] = calls
+    return out
 
 
 def genotype_fasta(
@@ -915,33 +965,30 @@ def run_tigger(
             unmutated_max=unmutated_max,
         )
         refs.update(novel_alleles)
-        if novel_alleles:
-            # Genotyping reads allele names out of v_call, so a novel allele --
-            # a name IgBLAST never assigned -- can never be considered, and
-            # find_novel would change nothing at all. tigger appends the novel
-            # name to the call of every sequence assigned to the germline it was
-            # derived from, letting the unmutated test choose between the two.
-            df = df.copy()
-            calls = df[col_v].astype(str)
-            for novel_name in novel_alleles:
-                parent = novel_name.split("_")[0]
-                hit = calls.str.contains(parent, regex=False)
-                calls = calls.mask(hit, calls + "," + novel_name)
-            df[col_v] = calls
         log.info("[tigger] found %d novel alleles", len(novel_alleles))
+
+    # Genotyping reads allele names out of v_call, so a novel allele -- a name
+    # IgBLAST never assigned -- can never be considered, and find_novel would
+    # change nothing at all. tigger offers it by appending the novel name to
+    # the call of every sequence assigned to the germline it came from, then
+    # lets the unmutated test decide which of the two the sequence matches.
+    #
+    # Scoped to genotyping, as in R: the returned table keeps the caller's own
+    # v_call, so an inferred name never masquerades as an IgBLAST assignment.
+    df_geno = _offer_novel_alleles(df, novel_alleles, col_v) if novel_alleles else df
 
     genotype_table = pd.DataFrame()
     if genotype_method == "bayesian":
         log.info("[tigger] step 2: inferGenotypeBayesian")
         genotype, genotype_table = infer_genotype_bayesian(
-            df, refs,
+            df_geno, refs,
             col_v=col_v, col_seq=col_seq, col_germ=col_germ,
             find_unmutated=find_unmutated, unmutated_max=unmutated_max,
         )
     else:
         log.info("[tigger] step 2: inferGenotype")
         genotype = infer_genotype(
-            df, refs,
+            df_geno, refs,
             col_v=col_v, col_seq=col_seq, col_germ=col_germ,
             fraction_to_explain=GENOTYPE_FRACTION_TO_EXPLAIN,
             gene_cutoff=GENE_CUTOFF,
