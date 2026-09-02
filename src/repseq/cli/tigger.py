@@ -54,6 +54,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--colProd", dest="col_prod", default="productive")
     parser.add_argument("--colCDR3Len", dest="col_cdr3_len", default="cdr3_length")
     parser.add_argument("--findUnmutated", dest="find_unmutated", default="TRUE")
+    parser.add_argument("--genotypeMethod", dest="genotype_method", default="frequency",
+                        choices=["frequency", "bayesian"],
+                        help="frequency = tigger::inferGenotype (alleles explaining "
+                             "87.5%% of sequences). bayesian = inferGenotypeBayesian, "
+                             "which scores 1-4 allele models and reports k_diff, the "
+                             "confidence gap behind the call.")
     parser.add_argument("--textSize", dest="text_size", type=int, default=12)
     parser.add_argument("--keepGene", dest="keep_gene", default="gene")
     return parser.parse_args(argv)
@@ -61,7 +67,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def run_python_engine(args: argparse.Namespace) -> None:
     import pandas as pd
-    from repseq.tigger import run_tigger
+    from repseq.tigger import (
+        _load_imgt_references,
+        genotype_fasta,
+        run_tigger,
+        write_genotype_fasta,
+    )
 
     path_work = Path(args.path_work)
     path_work.mkdir(parents=True, exist_ok=True)
@@ -91,7 +102,7 @@ def run_python_engine(args: argparse.Namespace) -> None:
             # Novel allele detection is typically heavy-chain only.
             find_novel = parse_bool(args.find_novel) and mode == "heavy"
 
-            db_out, genotype, novel_alleles = run_tigger(
+            db_out, genotype, novel_alleles, genotype_table = run_tigger(
                 df=db,
                 path_imgt=args.path_imgt,
                 col_v=args.col_v,
@@ -104,6 +115,7 @@ def run_python_engine(args: argparse.Namespace) -> None:
                 min_freq_genotype=args.min_freq_genotype,
                 unmutated_max=args.unmutated_max,
                 find_unmutated=parse_bool(args.find_unmutated),
+                genotype_method=args.genotype_method,
             )
 
             # Save annotated TSV
@@ -117,6 +129,16 @@ def run_python_engine(args: argparse.Namespace) -> None:
                 json.dump(genotype, fh, indent=2)
             log.info(" - genotype -> %s (%d genes)", out_geno.name, len(genotype))
 
+            # Bayesian evidence per gene: k_diff says how far the winning
+            # zygosity model beat the runner-up, which a frequency rule cannot
+            # express. Written out so a marginal call can be found later.
+            if not genotype_table.empty:
+                out_tab = path_work / f"genotype_evidence_{mode}_{subj}.csv"
+                genotype_table.to_csv(out_tab, index=False)
+                marginal = int((genotype_table["k_diff"] < 1.0).sum())
+                log.info(" - genotype evidence -> %s (%d genes with k_diff<1)",
+                         out_tab.name, marginal)
+
             # Save novel alleles FASTA (if any)
             if novel_alleles:
                 out_novel = path_work / f"novel_alleles_{mode}_{subj}.fasta"
@@ -124,6 +146,17 @@ def run_python_engine(args: argparse.Namespace) -> None:
                     for name, seq in novel_alleles.items():
                         fh.write(f">{name}\n{seq}\n")
                 log.info(" - novel alleles -> %s (%d)", out_novel.name, len(novel_alleles))
+
+            # Germline set for downstream reconstruction. Anything this step can
+            # write into v_call_genotyped -- a novel allele, or an allele of a
+            # gene left on its original call -- has to be resolvable by name
+            # later, or the sequence fails with no germline and no reason given.
+            refs = _load_imgt_references(args.path_imgt)
+            write_genotype_fasta(
+                path_work / f"genotype_v_{mode}_{subj}.fasta",
+                genotype_fasta(refs, novel_alleles),
+                n_reference=len(refs),
+            )
 
 
 def main(argv: list[str] | None = None) -> None:

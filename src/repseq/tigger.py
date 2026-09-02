@@ -15,7 +15,7 @@ import logging
 import re
 from collections import defaultdict
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -27,8 +27,19 @@ ACGT = set("ACGT")
 # Positions (0-based, IMGT-aligned) covering FWR1+CDR1+FWR2+CDR2+FWR3 = pos 0..311
 # We restrict SNP detection to the V-region only (exclude junction/CDR3)
 V_REGION_END = 312   # IMGT position 312 (1-based) = index 311 (0-based)
-MIN_SEQS_FOR_NOVEL = 5   # minimum sequences supporting a novel allele
-NOVEL_SNP_FREQ_MIN = 0.25  # minimum frequency of SNP at a position to call it novel
+MIN_SEQS_FOR_NOVEL = 50  # sequences that must carry the candidate (tigger default)
+# tigger::findNovelAlleles defaults
+# 50, not tigger's 200: at 200 a low-usage IGHV never reaches the test at all,
+# and those are the genes whose alleles are least well covered by IMGT. Keeping
+# min_seqs at tigger's 50 holds the evidence bar for calling a polymorphism,
+# so this widens what is examined without widening what is believed.
+NOVEL_GERMLINE_MIN = 50
+NOVEL_MUT_RANGE = (1, 10)  # total-mutation window the regression is fitted over
+NOVEL_Y_INTERCEPT = 0.125  # mutation rate at zero mutations above which SHM cannot explain it
+NOVEL_ALPHA = 0.05         # confidence level for the intercept bound is 1-2*alpha
+NOVEL_J_MAX = 0.15         # max share of one J gene / junction length among carriers
+NOVEL_MIN_FRAC = 0.75      # min fraction of sequences that must cover a position
+NOVEL_SNP_FREQ_MIN = 0.25  # (unused by the regression method; kept for CLI compat)
 NOVEL_SNP_FREQ_MAX = 0.75  # SNP frequency upper bound (avoid sequencing errors)
 GENOTYPE_MIN_FREQ = 0.125  # (legacy) minimum allele frequency to include in genotype
 UNMUTATED_MAX_DIFFS = 0    # number of allowed mismatches for "unmutated" sequences
@@ -141,98 +152,244 @@ def _load_imgt_references(path_imgt: str | Path) -> dict[str, str]:
 # Step 1: findNovelAlleles
 # ---------------------------------------------------------------------------
 
+def _lower_intercept_ci(rates: np.ndarray, x: np.ndarray, alpha: float) -> float:
+    """Lower bound of the intercept's confidence interval from lm(rate ~ x).
+
+    tigger's findLowerY: ``confint(lm(x ~ y), level = 1 - 2*alpha)[[1]]``. The
+    level is 1-2*alpha, so each tail holds alpha and the bound is the
+    (1-alpha) t-quantile below the fitted intercept.
+
+    The intercept is the position's mutation rate extrapolated to zero
+    mutations. Somatic hypermutation cannot produce a rate above zero there --
+    a sequence with no mutations has nothing mutated -- so an intercept that
+    stays high means the position differs in the germline itself.
+    """
+    from scipy import stats
+
+    n = len(x)
+    if n < 3:
+        return float("-inf")          # cannot fit a line with error bars
+    xm, ym = x.mean(), rates.mean()
+    sxx = float(((x - xm) ** 2).sum())
+    if sxx == 0:
+        return float("-inf")          # every point at one mutation count
+    slope = float(((x - xm) * (rates - ym)).sum() / sxx)
+    intercept = float(ym - slope * xm)
+    resid = rates - (intercept + slope * x)
+    rss = float((resid ** 2).sum())
+    s2 = rss / (n - 2)
+    if s2 <= 0:
+        return intercept              # perfect fit: no interval to subtract
+    se_intercept = (s2 * (1.0 / n + xm ** 2 / sxx)) ** 0.5
+    t = stats.t.ppf(1 - alpha, n - 2)
+    return intercept - t * se_intercept
+
+
+def _mutation_counts(
+    seqs: list[str],
+    germ: str,
+    pos_from: int,
+    pos_to: int,
+    row_max: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Mutations per sequence within [pos_from, pos_to) (0-based, end-exclusive).
+
+    ``row_max`` is tigger 1.1.3's ``pos_range_max``: a per-sequence upper bound,
+    normally v_germline_end. Without it a V that stops short 3' has its junction
+    nucleotides compared against V germline positions, and every one of those
+    counts as a V mutation -- inflating the mutation count that the novel-allele
+    regression is fitted against.
+    """
+    out = np.zeros(len(seqs), dtype=int)
+    for i, sq in enumerate(seqs):
+        end = pos_to if row_max is None else min(pos_to, int(row_max[i]))
+        n = min(len(sq), len(germ), end)
+        out[i] = sum(
+            1 for j in range(pos_from, n)
+            if sq[j] not in _IGNORED_CHARS and germ[j] not in _IGNORED_CHARS
+            and sq[j] != germ[j]
+        )
+    return out
+
+
 def find_novel_alleles(
     df: pd.DataFrame,
     refs: dict[str, str],
     col_v: str = "v_call",
     col_seq: str = "sequence_alignment",
     col_germ: str = "germline_alignment",
+    col_j: str = "j_call",
+    col_junction_length: str = "junction_length",
+    germline_min: int = NOVEL_GERMLINE_MIN,
+    pos_range_max: Optional[str] = "v_germline_end",
     min_seqs: int = MIN_SEQS_FOR_NOVEL,
-    snp_freq_min: float = NOVEL_SNP_FREQ_MIN,
-    snp_freq_max: float = NOVEL_SNP_FREQ_MAX,
-    unmutated_max: int = UNMUTATED_MAX_DIFFS,
+    mut_range: tuple[int, int] = NOVEL_MUT_RANGE,
+    pos_range: tuple[int, int] = (1, V_REGION_END),
+    y_intercept: float = NOVEL_Y_INTERCEPT,
+    alpha: float = NOVEL_ALPHA,
+    j_max: float = NOVEL_J_MAX,
+    min_frac: float = NOVEL_MIN_FRAC,
+    **_ignored,
 ) -> dict[str, str]:
-    """Detect novel alleles from consistent SNP patterns in unmutated sequences.
+    """Detect germline alleles missing from the reference (tigger's method).
 
-    For each known allele, finds sequences that:
-    - Are assigned to that allele (primary v_call)
-    - Are unmutated (0 differences from germline in V region)
-    - Show a consistent nucleotide difference from the reference at ≥1 position
+    A position that differs from the reference is either somatic hypermutation
+    or a germline polymorphism, and the two separate by how the difference
+    behaves as sequences accumulate mutations. SHM at a given position grows
+    with overall mutation load and vanishes in sequences carrying none. A
+    germline difference does not: it is there whether the sequence has one
+    mutation or ten.
 
-    Returns dict of {novel_allele_name: novel_sequence}.
+    So for each position, regress its mutation rate against the sequences'
+    total mutation count and extrapolate to zero. An intercept that stays above
+    ``y_intercept`` cannot be SHM, and the position is a candidate polymorphism.
+
+    Candidates then have to survive three checks that an expanded clone would
+    fail: the same SNP pattern must appear in at least ``min_seqs`` sequences
+    that are otherwise unmutated, and those sequences must spread across J genes
+    and junction lengths (no single J/length combination above ``j_max``). A
+    clone shares its J and its junction length; a germline allele does not.
+
+    This replaces an earlier implementation that selected unmutated sequences
+    and then looked for positions where they differed from the reference --
+    conditions that cannot both hold, so it returned nothing on any input.
+
+    Returns {novel_allele_name: gapped_sequence}.
     """
+    required = [col_v, col_seq]
+    missing = [c for c in required if c not in df.columns]
+    if missing:
+        log.warning("find_novel_alleles: missing column(s) %s; skipping",
+                    ", ".join(missing))
+        return {}
+
+    have_j = col_j in df.columns
+    have_jl = col_junction_length in df.columns
+    if not (have_j and have_jl):
+        log.warning(
+            "find_novel_alleles: %s missing, so the clone check (a novel allele "
+            "must appear across J genes and junction lengths) cannot run; "
+            "candidates will not be reported",
+            " and ".join(c for c, ok in
+                         [(col_j, have_j), (col_junction_length, have_jl)] if not ok),
+        )
+        return {}
+
+    pos_from, pos_to = pos_range[0] - 1, pos_range[1]
+    mut_span = mut_range[1] - mut_range[0]
+    work = df.copy()
+    work["_v_primary"] = work[col_v].astype(str).apply(_primary_allele)
+
     novel: dict[str, str] = {}
-
-    # Work with primary allele only
-    df = df.copy()
-    df["_v_primary"] = df[col_v].astype(str).apply(_primary_allele)
-    df["_v_gene"] = df["_v_primary"].apply(_strip_allele)
-
-    for allele, group in df.groupby("_v_primary"):
+    for allele, group in work.groupby("_v_primary", sort=True):
         allele = str(allele)
-        if allele not in refs:
+        if allele not in refs or len(group) < germline_min:
             continue
-        ref_seq = refs[allele].upper()
-        ref_len = min(len(ref_seq), V_REGION_END)
+        germ = refs[allele].upper()
+        seqs_all = [str(x).upper() for x in group[col_seq]]
+        row_max = None
+        if pos_range_max and pos_range_max in group.columns:
+            row_max = pd.to_numeric(group[pos_range_max], errors="coerce").fillna(pos_to).to_numpy()
+        counts_all = _mutation_counts(seqs_all, germ, pos_from, pos_to, row_max)
 
-        # Select unmutated sequences (germline column or IMGT ref fallback)
-        unmut = group[_unmutated_mask(group, refs, col_v, col_seq, col_germ, unmutated_max)]
-        if len(unmut) < min_seqs:
-            continue
+        # tigger walks mut_min upward when the low range is uninformative.
+        for mut_min in range(mut_range[0], mut_range[1] + 1):
+            mut_max = mut_min + mut_span
+            sel = np.where((counts_all >= mut_min) & (counts_all <= mut_max))[0]
+            if len(sel) < min_seqs:
+                continue
+            seqs = [seqs_all[i] for i in sel]
+            counts = counts_all[sel]
+            sub = group.iloc[sel]
 
-        # Per-position frequency of each nucleotide in observed sequences
-        # Only look at positions where reference is ACGT
-        snp_positions: list[tuple[int, str, str]] = []  # (pos, ref_nt, novel_nt)
+            # --- positions whose mutation rate survives extrapolation to zero
+            n_pos = min(len(germ), pos_to)
+            arr = np.array([
+                [sq[j] if j < len(sq) else "-" for j in range(pos_from, n_pos)]
+                for sq in seqs
+            ])
+            germ_arr = np.array(list(germ[pos_from:n_pos]))
+            ignored = np.isin(arr, list(_IGNORED_CHARS))
+            observed = ~ignored
+            if row_max is not None:
+                # Past v_germline_end the alignment is no longer V, so those
+                # columns must not count toward a position's coverage or rate.
+                limits = row_max[sel]
+                col_pos = np.arange(pos_from, n_pos) + 1     # 1-based, as IMGT
+                observed &= col_pos[None, :] <= limits[:, None]
+            mutated = (arr != germ_arr) & observed & ~np.isin(germ_arr, list(_IGNORED_CHARS))
 
-        for pos in range(ref_len):
-            ref_nt = ref_seq[pos]
-            if ref_nt not in ACGT:
+            # A position seen in too few sequences says nothing (leading gaps).
+            pass_frac = observed.mean(axis=0) >= min_frac
+            uniq_counts = np.unique(counts)
+            if len(uniq_counts) < 3:
                 continue
 
-            obs_nts: list[str] = []
-            for _, row in unmut.iterrows():
-                s = str(row[col_seq]).upper()
-                if pos < len(s) and s[pos] in ACGT:
-                    obs_nts.append(s[pos])
-
-            if not obs_nts:
-                continue
-
-            counts: dict[str, int] = defaultdict(int)
-            for nt in obs_nts:
-                counts[nt] += 1
-            total = len(obs_nts)
-
-            for nt, cnt in counts.items():
-                if nt == ref_nt:
+            candidates: list[int] = []
+            for pi in range(arr.shape[1]):
+                if not pass_frac[pi]:
                     continue
-                freq = cnt / total
-                if snp_freq_min <= freq <= snp_freq_max:
-                    snp_positions.append((pos, ref_nt, nt))
+                rates = np.array([mutated[counts == c, pi].mean() for c in uniq_counts])
+                if rates.max() <= y_intercept:
+                    continue          # cannot clear the bar anywhere; skip the fit
+                x = uniq_counts + 1 - mut_min
+                if _lower_intercept_ci(rates, x.astype(float), alpha) > y_intercept:
+                    candidates.append(pi + pos_from)
+            if not candidates:
+                continue
 
-        if not snp_positions:
-            continue
+            # --- the SNP pattern must look like a germline, not a clone
+            germ_pattern = "".join(germ[p] for p in candidates)
+            patterns: dict[str, list[int]] = {}
+            for row_i, sq in enumerate(seqs):
+                pat = "".join(sq[p] if p < len(sq) else "-" for p in candidates)
+                if pat == germ_pattern or any(ch in _IGNORED_CHARS for ch in pat):
+                    continue
+                patterns.setdefault(pat, []).append(row_i)
 
-        # Build novel allele sequence by applying SNPs to reference
-        novel_seq = list(ref_seq[:ref_len])
-        for pos, ref_nt, novel_nt in snp_positions:
-            novel_seq[pos] = novel_nt
+            chosen: Optional[str] = None
+            for pat, rows in sorted(patterns.items(), key=lambda kv: -len(kv[1])):
+                if len(rows) < min_seqs:
+                    continue
+                # Mutations outside the candidate positions must be absent:
+                # otherwise the pattern rides on a mutated background.
+                germ_masked = list(germ)
+                for p in candidates:
+                    germ_masked[p] = "N"
+                masked = "".join(germ_masked)
+                clean = [
+                    r for r in rows
+                    if _mutation_counts(
+                        [seqs[r]], masked, pos_from, pos_to,
+                        None if row_max is None else row_max[sel][[r]],
+                    )[0] == 0
+                ]
+                if len(clean) < min_seqs:
+                    continue
+                combos = (
+                    sub.iloc[clean]
+                    .assign(_j=sub.iloc[clean][col_j].astype(str).str.split(",").str[0]
+                            .str.split("*").str[0])
+                    .groupby(["_j", col_junction_length]).size()
+                )
+                if combos.empty or (combos.max() / combos.sum()) > j_max:
+                    continue          # one J/junction-length combination dominates: a clone
+                chosen = pat
+                break
 
-        novel_seq_str = "".join(novel_seq)
-        if novel_seq_str == ref_seq[:ref_len]:
-            continue
+            if chosen is None:
+                continue
 
-        # Name: e.g. IGHV1-2*01_S1_novel (SNP count suffix)
-        snp_label = f"_S{len(snp_positions)}_novel"
-        novel_name = f"{allele}{snp_label}"
-
-        # Avoid duplicates with existing refs or already-found novels
-        if novel_name not in refs and novel_name not in novel:
-            novel[novel_name] = novel_seq_str
-            log.info(
-                "  [novel] %s → %s (%d SNPs, %d unmutated seqs)",
-                allele, novel_name, len(snp_positions), len(unmut),
-            )
+            novel_seq = list(germ)
+            subs = []
+            for p, nt in zip(candidates, chosen):
+                subs.append(f"{germ[p]}{p + 1}{nt}")
+                novel_seq[p] = nt
+            name = f"{allele}_{'_'.join(subs)}"
+            novel[name] = "".join(novel_seq)
+            log.info("  [novel] %s -> %s (%d positions, mut_min=%d)",
+                     allele, name, len(candidates), mut_min)
+            break        # one novel allele per germline, as tigger reports
 
     return novel
 
@@ -240,6 +397,55 @@ def find_novel_alleles(
 # ---------------------------------------------------------------------------
 # Step 2: inferGenotype
 # ---------------------------------------------------------------------------
+
+def _collect_genotype_calls(
+    df: pd.DataFrame,
+    refs: dict[str, str],
+    col_v: str,
+    col_seq: str,
+    col_germ: str,
+    unmutated_max: int,
+    find_unmutated: bool,
+) -> list[list[str]]:
+    """Per-sequence allele calls that genotype inference is entitled to use.
+
+    With ``find_unmutated`` the call is narrowed to the alleles the sequence
+    matches exactly, which is the strong evidence: a heavily mutated sequence
+    can sit closer to an allele it did not come from, so letting it vote turns
+    somatic hypermutation into a genotype claim. Without it every call counts,
+    mutated or not.
+
+    Diverges from R in one place, on purpose: R strips the IMGT "D" designation
+    before looking the allele up in the germline set, so an allele that exists
+    only as a D-paralog (IGHV3-64D*09 -> IGHV3-64*09, not a germline name)
+    fails the lookup and its sequences leave the genotype entirely. Looking the
+    name up as called keeps that gene, and its sequences stay on their own
+    germline instead of being reassigned to a different gene.
+    """
+    seqs = df[col_seq].astype(str).tolist()
+    calls = df[col_v].astype(str).tolist()
+
+    out: list[list[str]] = []
+    for call, seq in zip(calls, seqs):
+        alleles = [a.strip() for a in str(call).split(",") if a.strip()]
+        if not alleles:
+            continue
+        if not find_unmutated:
+            out.append(list(dict.fromkeys(_strip_d_allele(a) for a in alleles)))
+            continue
+        if any(a not in refs for a in alleles):
+            continue
+        matched, seen = [], set()
+        for a in alleles:
+            if _count_v_mutations(seq, refs[a], len(refs[a])) <= unmutated_max:
+                sd = _strip_d_allele(a)
+                if sd not in seen:
+                    seen.add(sd)
+                    matched.append(sd)
+        if matched:
+            out.append(matched)
+    return out
+
 
 def infer_genotype(
     df: pd.DataFrame,
@@ -281,47 +487,9 @@ def infer_genotype(
     from collections import Counter
     from math import ceil
 
-    seqs = df[col_seq].astype(str).tolist()
-    calls = df[col_v].astype(str).tolist()
-
-    # Step 1 — findUnmutatedCalls: per sequence, the alleles it matches exactly.
-    # tigger compares against the full germline allele (not just the V region up
-    # to 312) and strips the IMGT "D" designation (getAllele strip_d=TRUE), so
-    # identical D-paralogs collapse onto the canonical gene.
-    unmut_calls: list[list[str]] = []
-    for call, seq in zip(calls, seqs):
-        alleles = [a.strip() for a in str(call).split(",") if a.strip()]
-        if not alleles:
-            continue
-
-        if not find_unmutated:
-            # tigger::inferGenotype(find_unmutated=FALSE) skips the germline
-            # comparison entirely and genotypes from every call, mutated or not.
-            unmut_calls.append(list(dict.fromkeys(_strip_d_allele(a) for a in alleles)))
-            continue
-
-        # tigger drops a sequence entirely if ANY called allele is absent from
-        # the germline reference (findUnmutatedCalls 'not_in_db' removal).
-        #
-        # DIVERGES FROM R, deliberately: R strips the IMGT "D" designation
-        # BEFORE this lookup (getAllele defaults to strip_d=TRUE inside
-        # findUnmutatedCalls), so an allele that exists only as a D-paralog --
-        # IGHV3-64D*09 becomes IGHV3-64*09, which is not a germline name --
-        # falls out of the genotype altogether, taking 190 sequences with it on
-        # this dataset. Looking up the name as called keeps that gene in the
-        # genotype and its sequences on their own germline.
-        if any(a not in refs for a in alleles):
-            continue
-        matched = []
-        seen = set()
-        for a in alleles:
-            if _count_v_mutations(seq, refs[a], len(refs[a])) <= unmutated_max:
-                sd = _strip_d_allele(a)
-                if sd not in seen:
-                    seen.add(sd)
-                    matched.append(sd)
-        if matched:
-            unmut_calls.append(matched)
+    unmut_calls = _collect_genotype_calls(
+        df, refs, col_v, col_seq, col_germ, unmutated_max, find_unmutated
+    )
 
     genotype: dict[str, list[str]] = {}
     n_unmut = len(unmut_calls)
@@ -365,6 +533,124 @@ def infer_genotype(
                  gene, genotype[gene], len(records))
 
     return genotype
+
+
+# tigger::inferGenotypeBayesian defaults.
+BAYES_PRIORS = (0.6, 0.4, 0.4, 0.35, 0.25, 0.25, 0.25, 0.25, 0.25)
+BAYES_ALPHA_DIRICHLET = (1.0, 1.0, 1.0, 1.0)   # c(0.5,0.5,0.5,0.5)*2
+BAYES_EPSILON = 0.01
+
+
+def _log_ddirichlet(x: np.ndarray, alpha: np.ndarray) -> float:
+    """log density of Dirichlet(alpha) at x, in log10 (tigger reports log10)."""
+    from scipy.special import gammaln
+
+    x = np.clip(np.asarray(x, dtype=float), 1e-300, None)
+    alpha = np.asarray(alpha, dtype=float)
+    ln = gammaln(alpha.sum()) - gammaln(alpha).sum() + ((alpha - 1) * np.log(x)).sum()
+    return float(ln / np.log(10.0))
+
+
+def _genotype_probabilities(
+    counts: Sequence[float],
+    priors: Sequence[float] = BAYES_PRIORS,
+    alpha_dirichlet: Sequence[float] = BAYES_ALPHA_DIRICHLET,
+    epsilon: float = BAYES_EPSILON,
+) -> tuple[float, float, float, float]:
+    """log10 likelihood of 1, 2, 3 and 4 alleles, given the top-4 allele counts.
+
+    Port of tigger's get_probabilites_with_priors. Each hypothesis is an
+    expected allele-frequency profile -- one allele takes everything, two split
+    it, and so on -- and the observed counts are scored against each as a
+    Dirichlet. This is what a frequency rule cannot do: it says how much better
+    two alleles explain the data than one, instead of taking the top two and
+    hoping.
+    """
+    X = np.sort(np.asarray(counts, dtype=float))[::-1][:4]
+    X = np.pad(X, (0, 4 - len(X)))
+    p = list(priors)
+    hyps = [
+        np.array([1.0, 0.0, 0.0, 0.0]),
+        np.array([p[0], p[1], 0.0, 0.0]),
+        np.array([p[2], p[3], p[4], 0.0]),
+        np.array([p[5], p[6], p[7], p[8]]),
+    ]
+    a0 = np.asarray(alpha_dirichlet, dtype=float)
+
+    for _ in range(50):
+        out = [_log_ddirichlet((h + epsilon) / (h + epsilon).sum(), a0 + X) for h in hyps]
+        # tigger rescales the counts when the densities underflow to zero, so
+        # the comparison stays meaningful for very deep genes.
+        if sorted(out, reverse=True)[1] > -300:
+            return tuple(out)          # type: ignore[return-value]
+        X = X / 10.0
+    return tuple(out)                  # type: ignore[return-value]
+
+
+def infer_genotype_bayesian(
+    df: pd.DataFrame,
+    refs: dict[str, str],
+    col_v: str = "v_call",
+    col_seq: str = "sequence_alignment",
+    col_germ: str = "germline_alignment",
+    find_unmutated: bool = True,
+    unmutated_max: int = UNMUTATED_MAX_DIFFS,
+    priors: Sequence[float] = BAYES_PRIORS,
+) -> tuple[dict[str, list[str]], pd.DataFrame]:
+    """Genotype by Bayesian model comparison (tigger::inferGenotypeBayesian).
+
+    The frequency method takes the alleles that explain 87.5% of the sequences.
+    That is a rule, not a measurement: it reports the same answer whether the
+    evidence was overwhelming or marginal. This scores 1/2/3/4-allele
+    hypotheses against the observed counts and reports ``k_diff``, the log10
+    gap between the best and second-best -- so a call on near-identical
+    paralogs like IGHV3-64 and IGHV3-64D comes with a stated confidence.
+
+    Returns ``(genotype, table)`` where genotype is {gene: [allele, ...]} as in
+    infer_genotype, and table carries the per-gene counts and k values.
+    """
+    unmut_calls = _collect_genotype_calls(
+        df, refs, col_v, col_seq, col_germ, unmutated_max, find_unmutated
+    )
+    genotype: dict[str, list[str]] = {}
+    rows: list[dict] = []
+    if not unmut_calls:
+        return genotype, pd.DataFrame()
+
+    gene_calls: dict[str, list[list[str]]] = {}
+    for matched in unmut_calls:
+        by_gene: dict[str, list[str]] = {}
+        for a in matched:
+            by_gene.setdefault(_strip_allele(a), []).append(a)
+        for g, alleles_of_g in by_gene.items():
+            gene_calls.setdefault(g, []).append(alleles_of_g)
+
+    for gene, records in sorted(gene_calls.items()):
+        tally: dict[str, float] = defaultdict(float)
+        for rec in records:
+            # An ambiguous call splits its weight, rather than crediting every
+            # allele in full and inflating them all.
+            for a in rec:
+                tally[a] += 1.0 / len(rec)
+        ordered = sorted(tally.items(), key=lambda kv: (-kv[1], kv[0]))
+        counts = [c for _, c in ordered]
+        kh, kd, kt, kq = _genotype_probabilities(counts, priors)
+        ks = sorted([kh, kd, kt, kq], reverse=True)
+        k_diff = ks[0] - ks[1]
+        n_alleles = int(np.argmax([kh, kd, kt, kq])) + 1
+        keep = [a for a, _ in ordered[:n_alleles]]
+
+        genotype[gene] = [a.split("*")[1] if "*" in a else a for a in keep]
+        rows.append({
+            "gene": gene, "alleles": ",".join(genotype[gene]),
+            "counts": ",".join(f"{c:.0f}" for c in counts[:n_alleles]),
+            "total": len(records), "kh": kh, "kd": kd, "kt": kt, "kq": kq,
+            "k_diff": k_diff,
+        })
+        log.info("  [genotype-bayes] %s: %s (k_diff=%.2f, %d unmutated seqs)",
+                 gene, genotype[gene], k_diff, len(records))
+
+    return genotype, pd.DataFrame(rows)
 
 
 # ---------------------------------------------------------------------------
@@ -517,6 +803,65 @@ def _best_matching_allele(
     return ",".join(best_alleles) if best_alleles else allowed[0]
 
 
+def genotype_fasta(
+    refs: dict[str, str],
+    novel_alleles: Optional[dict[str, str]] = None,
+) -> dict[str, str]:
+    """Germline set that every name this run can emit resolves against.
+
+    Downstream germline reconstruction looks alleles up **by name**, so any name
+    genotyping puts in ``v_call_genotyped`` has to exist in the reference it is
+    handed. When it does not, the sequence simply fails with no germline and no
+    stated reason -- that is how 70 sequences disappeared on a real run over the
+    name "IGHV3-64*09", and a novel allele would fail the same way, only in far
+    greater numbers since novel alleles land on commonly used genes.
+
+    tigger::genotypeFasta solves this by returning sequences rather than names,
+    and repseq needs the same. It differs in one way: R reassigns every sequence
+    into the genotype, so R can return the genotype subset alone. repseq leaves
+    a gene that is absent from the genotype on its original call (see
+    reassign_alleles), so those alleles must stay available too. Hence the whole
+    reference plus the novel alleles, not a subset -- extra entries cost a
+    lookup table, a missing one costs data.
+    """
+    out = dict(refs)
+    for name, seq in (novel_alleles or {}).items():
+        out[name] = seq
+    return out
+
+
+def write_genotype_fasta(
+    path: str | Path,
+    sequences: dict[str, str],
+    line_width: int = 60,
+    n_reference: Optional[int] = None,
+) -> Path:
+    """Write a germline set as IMGT-gapped FASTA (gaps preserved).
+
+    Written on every run, not only when novel alleles were found. The file is
+    what guarantees that every name genotyping emits has a germline downstream,
+    and making that conditional puts the guarantee back at the mercy of which
+    branch ran -- which is how sequences went missing before. It costs ~170 KB
+    against a multi-GB run.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as fh:
+        for name, seq in sequences.items():
+            fh.write(f">{name}\n")
+            for i in range(0, len(seq), line_width):
+                fh.write(seq[i:i + line_width] + "\n")
+    if n_reference is None:
+        log.info("[tigger] genotype V germlines: %d alleles -> %s",
+                 len(sequences), path.name)
+    else:
+        n_novel = len(sequences) - n_reference
+        log.info("[tigger] genotype V germlines: %d alleles (reference %d + novel %d)"
+                 " -> %s%s", len(sequences), n_reference, n_novel, path.name,
+                 "  [identical to the reference]" if n_novel == 0 else "")
+    return path
+
+
 # ---------------------------------------------------------------------------
 # Main entry point
 # ---------------------------------------------------------------------------
@@ -529,18 +874,20 @@ def run_tigger(
     col_germ: str = "germline_alignment",
     find_novel: bool = False,  # R pipeline infers genotype without novel alleles
     find_unmutated: bool = True,
+    genotype_method: str = "frequency",   # "frequency" | "bayesian"
     min_seqs_novel: int = MIN_SEQS_FOR_NOVEL,
     snp_freq_min: float = NOVEL_SNP_FREQ_MIN,
     snp_freq_max: float = NOVEL_SNP_FREQ_MAX,
     min_freq_genotype: float = GENOTYPE_MIN_FREQ,
     unmutated_max: int = UNMUTATED_MAX_DIFFS,
-) -> tuple[pd.DataFrame, dict[str, list[str]], dict[str, str]]:
+) -> tuple[pd.DataFrame, dict[str, list[str]], dict[str, str], pd.DataFrame]:
     """Run full TIgGER pipeline: novel allele detection → genotyping → reassignment.
 
     Returns:
         df_out       : input dataframe with added 'v_call_genotyped' column
         genotype     : {gene: [allele, ...]} inferred genotype
         novel_alleles: {novel_allele_name: sequence} found novel alleles
+        genotype_table: per-gene Bayesian evidence (empty for the frequency method)
     """
     # Preprocess: tigger fails on sequences with empty/NA CDR3, so drop them
     # up front (mirrors bcr_tigger.R cdr3_length == 0 / NA removal).
@@ -568,16 +915,25 @@ def run_tigger(
         refs.update(novel_alleles)
         log.info("[tigger] found %d novel alleles", len(novel_alleles))
 
-    log.info("[tigger] step 2: inferGenotype")
-    genotype = infer_genotype(
-        df, refs,
-        col_v=col_v, col_seq=col_seq, col_germ=col_germ,
-        fraction_to_explain=GENOTYPE_FRACTION_TO_EXPLAIN,
-        gene_cutoff=GENE_CUTOFF,
-        unmutated_max=unmutated_max,
-        find_unmutated=find_unmutated,
-    )
-    log.info("[tigger] genotype: %d genes inferred", len(genotype))
+    genotype_table = pd.DataFrame()
+    if genotype_method == "bayesian":
+        log.info("[tigger] step 2: inferGenotypeBayesian")
+        genotype, genotype_table = infer_genotype_bayesian(
+            df, refs,
+            col_v=col_v, col_seq=col_seq, col_germ=col_germ,
+            find_unmutated=find_unmutated, unmutated_max=unmutated_max,
+        )
+    else:
+        log.info("[tigger] step 2: inferGenotype")
+        genotype = infer_genotype(
+            df, refs,
+            col_v=col_v, col_seq=col_seq, col_germ=col_germ,
+            fraction_to_explain=GENOTYPE_FRACTION_TO_EXPLAIN,
+            gene_cutoff=GENE_CUTOFF,
+            unmutated_max=unmutated_max,
+            find_unmutated=find_unmutated,
+        )
+    log.info("[tigger] genotype: %d genes inferred (%s)", len(genotype), genotype_method)
 
     log.info("[tigger] step 3: reassignAlleles")
     df_out = reassign_alleles(
@@ -589,7 +945,7 @@ def run_tigger(
     changed = (df_out["v_call_genotyped"] != df_out[col_v].apply(_primary_allele)).sum()
     log.info("[tigger] reassigned %d / %d sequences", changed, len(df_out))
 
-    return df_out, genotype, novel_alleles
+    return df_out, genotype, novel_alleles, genotype_table
 
 
 # ---------------------------------------------------------------------------

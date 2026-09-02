@@ -292,6 +292,22 @@ class WorkflowConfig:
     # single read has nothing to be corrected against. Set 1 to annotate every
     # consensus sequence instead.
     presto_min_reads: int = 2
+    # tigger::inferGenotype(find_unmutated=). TRUE restricts genotyping to
+    # sequences that exactly match a germline, which is what tigger, its own R
+    # wrapper (old/bcr_tigger.R) and this package's CLI all default to; the
+    # pipeline used to hardcode FALSE here with no stated reason, and the flag
+    # never reached the genotyper anyway.
+    tigger_find_unmutated: bool = True
+    # "frequency" (tigger::inferGenotype) or "bayesian" (inferGenotypeBayesian,
+    # which also reports k_diff -- how decisively the winning zygosity model
+    # beat the next one, so a marginal call is visible rather than implied).
+    tigger_genotype_method: str = "frequency"
+    # Cross-sample contamination: BCRs sharing both a UMI and a sequence across
+    # samples are one molecule counted twice. "drop_minor" removes the trace
+    # copy (the sample whose read support is contamination_min_ratio-fold
+    # lower), "diagnose_only" reports without changing the data, "off" skips it.
+    contamination_action: str = "drop_minor"
+    contamination_min_ratio: float = 10.0
     run_igblast: bool = False  # run igblastn before MakeDb (set True for fresh FASTA input)
     annotate_c: bool = True   # annotate C-region (requires c_region_db)
     # TIgGER personalized V-gene genotyping. Its novel-allele test needs enough
@@ -655,6 +671,10 @@ class BCRWorkflow:
             steps.append(("preprocess", "preprocess", False))
         steps.extend([
             ("annotate", "annotate", False),
+            # Runs on the per-sample annotate output, before concat merges the
+            # samples together and the evidence (which sample a molecule came
+            # from) is gone.
+            ("_bridge_contamination", "_bridge_contamination", True),
             ("_bridge_annotate_to_tigger", "_bridge_annotate_to_tigger", True),
         ])
 
@@ -1035,6 +1055,81 @@ class BCRWorkflow:
         pd.DataFrame(rows).to_csv(out_path, index=False)
         log.info("  -> %s (%d rows)", out_path.name, len(rows))
         return out_path
+
+    def _bridge_contamination(self, *, dry_run: bool = False) -> None:
+        """Diagnose, and optionally clean, cross-sample contamination.
+
+        A UMI is a random per-molecule barcode and each sample is its own
+        library prep, so the same UMI on the same sequence in two samples means
+        one molecule was counted twice -- index hopping or handling carryover.
+        Sequence identity alone means nothing here, since one donor carries the
+        same clone in several tissues; the UMI is what separates the two.
+
+        This matters most for exactly the question these datasets are usually
+        asked: a molecule left in the sample it never occupied shows up as
+        cross-tissue clone sharing that did not happen.
+        """
+        import pandas as pd
+
+        from repseq.qc import (
+            check_cross_sample_contamination,
+            drop_contaminant_minor_copies,
+        )
+
+        c = self.config
+        if c.contamination_action == "off":
+            return
+
+        paths = sorted(
+            p for d in c.data_dir().glob("annotate_*")
+            for p in d.glob("*/*_qc-pass.tsv")
+        )
+        if len(paths) < 2:
+            log.info("[contamination] fewer than 2 samples; nothing to compare")
+            return
+        if dry_run:
+            log.info("[contamination] (dry-run) would check %d samples", len(paths))
+            return
+
+        dfs = {p.parent.name: pd.read_csv(p, sep="\t", low_memory=False) for p in paths}
+        by_name = {p.parent.name: p for p in paths}
+
+        overlaps = check_cross_sample_contamination(dfs)
+        c.aux_dir().mkdir(parents=True, exist_ok=True)
+        report = c.aux_dir() / "cross_sample_contamination.csv"
+        overlaps.to_csv(report, index=False)
+
+        if overlaps.empty:
+            log.info("[contamination] none detected across %d samples", len(dfs))
+            return
+
+        worst = max(overlaps["pct_of_s1"].max(), overlaps["pct_of_s2"].max())
+        log.info("[contamination] %d sample pairs share molecules, worst %.2f%% "
+                 "-> %s", len(overlaps), worst, report)
+        if worst >= 1.0:
+            # Below a percent this is background carryover; at a percent it is
+            # enough to move a cross-sample comparison and wants a human.
+            log.warning("[contamination] %.2f%% of a sample is shared with "
+                        "another; inspect %s before trusting cross-sample "
+                        "comparisons", worst, report)
+
+        if c.contamination_action != "drop_minor":
+            return
+
+        cleaned, dropped = drop_contaminant_minor_copies(
+            dfs, min_ratio=c.contamination_min_ratio
+        )
+        if dropped.empty:
+            log.info("[contamination] no pair had a clear enough read-depth "
+                     "winner (min ratio %g); nothing removed", c.contamination_min_ratio)
+            return
+
+        dropped.to_csv(c.aux_dir() / "contamination_dropped.csv", index=False)
+        for name, df in cleaned.items():
+            if len(df) != len(dfs[name]):
+                df.to_csv(by_name[name], sep="\t", index=False)
+        log.info("[contamination] removed %d trace copies -> %s",
+                 len(dropped), c.aux_dir() / "contamination_dropped.csv")
 
     def _bridge_annotate_to_tigger(self) -> None:
         """After annotate: concat per-sample TSVs by subject, generate tigger input CSV."""
@@ -1917,7 +2012,8 @@ class BCRWorkflow:
             "--heavyLight",
             "TRUE" if c.clone_mode in ("hl", "propagate") else "FALSE",
             "--findUnmutated",
-            "FALSE",
+            "TRUE" if c.tigger_find_unmutated else "FALSE",
+            "--genotypeMethod", c.tigger_genotype_method,
         ]
         self._run_cmd(cmd, dry_run=dry_run)
 
@@ -2037,6 +2133,39 @@ class BCRWorkflow:
         ]
         self._run_cmd(cmd, dry_run=dry_run)
 
+    def _germline_v_reference(self) -> Path:
+        """V germlines that create_germlines should build against.
+
+        When genotyping ran it may have written names the stock reference does
+        not carry -- a novel allele it inferred, or the D-paralog form of an
+        allele -- and a germline cannot be built for a name that is not there.
+        tigger solves this by handing downstream the *sequences* rather than
+        names (genotypeFasta), and this is that file: the reference plus
+        anything genotyping added.
+
+        Falls back to the stock reference when tigger did not run or the file is
+        absent, so nothing depends on the optional step having happened.
+        """
+        c = self.config
+        stock = c.imgt_root() / c.imgt_v_concat
+        if not c.run_tigger:
+            return stock
+        mode = "heavy"
+        candidates = sorted(
+            (c.data_dir() / "tigger").glob(f"genotype_v_{mode}_*.fasta")
+        )
+        if not candidates:
+            log.warning(
+                "[create_germlines] no genotype V FASTA from tigger; using %s. "
+                "A novel or renamed allele would have no germline here.", stock.name,
+            )
+            return stock
+        if len(candidates) > 1:
+            log.warning("[create_germlines] %d genotype V FASTAs found; using %s",
+                        len(candidates), candidates[0].name)
+        log.info("[create_germlines] V germlines from %s", candidates[0].name)
+        return candidates[0]
+
     def create_germlines(self, *, dry_run: bool = False) -> None:
         c = self.config
         if c.locus == "TR":
@@ -2059,7 +2188,7 @@ class BCRWorkflow:
             sys.executable, "-m", "repseq.cli.create_germlines",
             "-A", str(c.aux_dir() / "subj_info_createGermlines.csv"),
             "-B", str(create_dir),
-            "-C", str(c.imgt_root() / c.imgt_v_concat),
+            "-C", str(self._germline_v_reference()),
             "-D", str(c.imgt_root() / c.imgt_d_concat),
             "-E", str(c.imgt_root() / c.imgt_j_concat),
             "-G", c.col_seq_alignment,
