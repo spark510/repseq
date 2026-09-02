@@ -250,6 +250,7 @@ def infer_genotype(
     fraction_to_explain: float = GENOTYPE_FRACTION_TO_EXPLAIN,
     gene_cutoff: float = GENE_CUTOFF,
     unmutated_max: int = UNMUTATED_MAX_DIFFS,
+    find_unmutated: bool = True,
     min_freq: float | None = None,  # deprecated; kept for backward compatibility
 ) -> dict[str, list[str]]:
     """Infer subject-specific V gene genotype from unmutated sequences.
@@ -292,8 +293,23 @@ def infer_genotype(
         alleles = [a.strip() for a in str(call).split(",") if a.strip()]
         if not alleles:
             continue
+
+        if not find_unmutated:
+            # tigger::inferGenotype(find_unmutated=FALSE) skips the germline
+            # comparison entirely and genotypes from every call, mutated or not.
+            unmut_calls.append(list(dict.fromkeys(_strip_d_allele(a) for a in alleles)))
+            continue
+
         # tigger drops a sequence entirely if ANY called allele is absent from
         # the germline reference (findUnmutatedCalls 'not_in_db' removal).
+        #
+        # DIVERGES FROM R, deliberately: R strips the IMGT "D" designation
+        # BEFORE this lookup (getAllele defaults to strip_d=TRUE inside
+        # findUnmutatedCalls), so an allele that exists only as a D-paralog --
+        # IGHV3-64D*09 becomes IGHV3-64*09, which is not a germline name --
+        # falls out of the genotype altogether, taking 190 sequences with it on
+        # this dataset. Looking up the name as called keeps that gene in the
+        # genotype and its sequences on their own germline.
         if any(a not in refs for a in alleles):
             continue
         matched = []
@@ -375,29 +391,45 @@ def reassign_alleles(
     out = df.copy()
     v_genotyped: list[str] = []
 
+    # Full allele names per genotype gene, resolved against the reference.
+    allowed_by_gene = {
+        gene: [_resolve_allele_name(gene, a, refs) for a in alleles]
+        for gene, alleles in genotype.items()
+    }
+
     for _, row in df.iterrows():
         v_orig = str(row[col_v])
         primary = _primary_allele(v_orig)
         gene = _strip_allele(primary)
 
-        # Gene not in genotype → keep original
-        if gene not in genotype:
+        allowed = allowed_by_gene.get(gene)
+
+        # --- Gene absent from the genotype.
+        #
+        # DIVERGES FROM tigger::reassignAlleles, deliberately. R assigns these
+        # to the nearest allele anywhere in the genotype, across gene
+        # boundaries: on this dataset it moved IGHV5-10-1*01 sequences (7
+        # mismatches from their own germline) onto IGHV5-51*01 (20 mismatches),
+        # nearly tripling their apparent SHM. Since the point of genotyping is
+        # to measure mutation against the right germline, keeping IgBLAST's
+        # call -- which is the closer one -- serves that better.
+        if allowed is None:
             v_genotyped.append(v_orig)
             continue
 
-        # genotype stores bare allele numbers (tigger convention); rebuild the
-        # full allele names for this gene.
-        allowed = [_resolve_allele_name(gene, a, refs) for a in genotype[gene]]
-
-        # Primary allele is already in genotype → keep
-        if primary in allowed:
-            v_genotyped.append(primary)
+        # --- Homozygous gene: assign by name, no sequence comparison (R does
+        # the same; there is only one candidate, so distance cannot decide).
+        if len(allowed) == 1:
+            v_genotyped.append(allowed[0])
             continue
 
-        # Need to reassign: pick best matching allele from genotype
-        seq = str(row[col_seq]).upper()
-        best_allele = _best_matching_allele(seq, allowed, refs)
-        v_genotyped.append(best_allele)
+        # --- Heterozygous gene: nearest allele among that gene's genotype
+        # alleles, ties reported comma-joined. Note this runs even when the
+        # original call is already in the genotype, because a tie must still be
+        # reported as a tie -- short-circuiting on the original call hid ties
+        # that R reports (e.g. IGHV3-30*04,IGHV3-30*18).
+        seq = str(row[col_seq])
+        v_genotyped.append(_best_matching_allele(seq, allowed, refs))
 
     out["v_call_genotyped"] = v_genotyped
     return out
@@ -431,34 +463,55 @@ def _resolve_allele_name(gene: str, allele: str, refs: dict[str, str]) -> str:
     return plain
 
 
+# Positions ignored when comparing a sequence to a germline, matching
+# alakazam::getMutatedPositions(ignored_regex = "[\\.N-]").
+_IGNORED_CHARS = frozenset(".N-")
+
+
+def _mutated_count(obs_seq: str, ref_seq: str) -> int:
+    """Mismatches between a sequence and a germline, tigger's way.
+
+    Ports getMutatedPositions: compare over min(len(obs), len(ref)), and skip a
+    position when EITHER side holds an ignored character ('.', 'N', '-').
+
+    This counts mismatches rather than matches. The two are not interchangeable
+    once alleles differ in length or gap content: maximising matches favours the
+    longer/less-gapped reference, so a shorter allele that fits the sequence
+    perfectly could lose to a longer one that merely overlaps it in more places.
+    That is what made ties resolve differently from R.
+    """
+    obs = obs_seq.upper()
+    ref = ref_seq.upper()
+    n = min(len(obs), len(ref))
+    return sum(
+        1 for i in range(n)
+        if obs[i] not in _IGNORED_CHARS
+        and ref[i] not in _IGNORED_CHARS
+        and obs[i] != ref[i]
+    )
+
+
 def _best_matching_allele(
     obs_seq: str,
     allowed: list[str],
     refs: dict[str, str],
 ) -> str:
-    """Return the allele(s) from `allowed` whose reference best matches `obs_seq`.
+    """Allele(s) from `allowed` closest to `obs_seq`, comma-joined on a tie.
 
-    When several alleles tie for the best match they are all returned,
-    comma-joined (matching tigger::reassignAlleles, which reports ambiguous ties
-    rather than silently picking one). Downstream consumers take the first allele
-    before the comma, so this is safe while preserving the ambiguity.
+    tigger::reassignAlleles reports every allele at the minimum distance rather
+    than silently picking one, so an ambiguous assignment stays visible.
     """
     best_alleles: list[str] = []
-    best_matches = -1
+    best_dist: Optional[int] = None
 
     for allele in allowed:
         if allele not in refs:
             continue
-        ref = refs[allele].upper()
-        n = min(len(obs_seq), len(ref), V_REGION_END)
-        matches = sum(
-            1 for i in range(n)
-            if obs_seq[i] in ACGT and ref[i] in ACGT and obs_seq[i] == ref[i]
-        )
-        if matches > best_matches:
-            best_matches = matches
+        d = _mutated_count(obs_seq, refs[allele])
+        if best_dist is None or d < best_dist:
+            best_dist = d
             best_alleles = [allele]
-        elif matches == best_matches:
+        elif d == best_dist:
             best_alleles.append(allele)
 
     return ",".join(best_alleles) if best_alleles else allowed[0]
@@ -475,6 +528,7 @@ def run_tigger(
     col_seq: str = "sequence_alignment",
     col_germ: str = "germline_alignment",
     find_novel: bool = False,  # R pipeline infers genotype without novel alleles
+    find_unmutated: bool = True,
     min_seqs_novel: int = MIN_SEQS_FOR_NOVEL,
     snp_freq_min: float = NOVEL_SNP_FREQ_MIN,
     snp_freq_max: float = NOVEL_SNP_FREQ_MAX,
@@ -521,6 +575,7 @@ def run_tigger(
         fraction_to_explain=GENOTYPE_FRACTION_TO_EXPLAIN,
         gene_cutoff=GENE_CUTOFF,
         unmutated_max=unmutated_max,
+        find_unmutated=find_unmutated,
     )
     log.info("[tigger] genotype: %d genes inferred", len(genotype))
 
