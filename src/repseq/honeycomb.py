@@ -343,6 +343,8 @@ def plot_honeycomb(
     label_fontsize: float = 7.0,
     clone_rotation: float = 0.0,
     cell_scale: float = 0.72,
+    edge_color: str = "white",
+    edge_width: Optional[float] = None,
     figsize: Optional[tuple[float, float]] = None,
     bg_color: str = "white",
     title: Optional[str] = None,
@@ -402,10 +404,12 @@ def plot_honeycomb(
     else:
         fig = ax.figure
 
-    # Hairlines vanish into mush once there are tens of thousands of cells.
-    lw = 0.1 if n_seqs < 50_000 else 0.0
+    # Hairlines vanish into mush once there are tens of thousands of cells, so
+    # the default thins them out; edge_width overrides that for figures printed
+    # large, where a visible cell border is what separates neighbouring clones.
+    lw = edge_width if edge_width is not None else (0.1 if n_seqs < 50_000 else 0.0)
     ax.add_collection(
-        PolyCollection(verts, facecolors=colors, edgecolors="white",
+        PolyCollection(verts, facecolors=colors, edgecolors=edge_color,
                        linewidths=lw, closed=True)
     )
     ax.set_facecolor(bg_color)
@@ -440,8 +444,13 @@ def plot_honeycomb(
     fig.tight_layout()
 
     if save_path:
-        fig.savefig(save_path, bbox_inches="tight", dpi=dpi)
-        log.info("wrote %s", save_path)
+        # TIFF for journals that demand raster at a stated dpi; EPS/PDF/SVG stay
+        # vector, where dpi only affects any rasterised element.
+        kwargs = {"bbox_inches": "tight", "dpi": dpi}
+        if str(save_path).lower().endswith((".tif", ".tiff")):
+            kwargs["pil_kwargs"] = {"compression": "tiff_lzw"}
+        fig.savefig(save_path, **kwargs)
+        log.info("wrote %s (dpi=%s)", save_path, dpi)
     if show:
         plt.show()
     return fig, ax
