@@ -14,10 +14,10 @@ dependencies = [
     "matplotlib>=3.7",
     "scipy>=1.10",
     "pyyaml>=6.0",
+    # Bio.SeqIO reads the IMGT germline FASTAs that genotyping and germline
+    # reconstruction are built on, so it is required, not optional.
+    "biopython>=1.80",
 ]
-
-[project.optional-dependencies]
-circos = ["pycirclize>=1.6"]
 
 [project.scripts]
 repseq-pipeline       = "repseq.cli.pipeline:main"
@@ -31,15 +31,36 @@ repseq-infer-clone    = "repseq.cli.infer_clone:main"
 repseq-germlines      = "repseq.cli.create_germlines:main"
 repseq-collapse       = "repseq.cli.collapse:main"
 repseq-mutation       = "repseq.cli.mutation:main"
+repseq-baseline       = "repseq.cli.baseline:main"
+repseq-diversity      = "repseq.cli.diversity:main"
+repseq-stats-testing  = "repseq.cli.stats_testing:main"
+repseq-isotype        = "repseq.cli.isotype:main"
 repseq-clone-info     = "repseq.cli.clone_info:main"
 repseq-tcr-clone      = "repseq.cli.tcr_clone:main"
 repseq-circos         = "repseq.cli.circos:main"
 repseq-samplesheet    = "repseq.cli.samplesheet:main"
 repseq-bulk-abseq     = "repseq.cli.bulk_abseq:main"
 repseq-bulk-abseq-umi = "repseq.cli.bulk_abseq_umi:main"
+repseq-bulk-dual-primer = "repseq.cli.bulk_dual_primer:main"
+repseq-bulk-no-umi    = "repseq.cli.bulk_no_umi:main"
+repseq-bulk-single-end = "repseq.cli.bulk_single_end:main"
+repseq-alluvial       = "repseq.cli.alluvial:main"
+repseq-vj             = "repseq.cli.vj:main"
+repseq-vis            = "repseq.cli.vis:main"
+repseq-overlap        = "repseq.cli.overlap:main"
+repseq-graphs         = "repseq.cli.graphs:main"
+repseq-report         = "repseq.cli.report:main"
+
+[project.optional-dependencies]
+circos = ["pycirclize>=1.6"]
+graphs = ["networkx>=3.0"]
+stats  = ["statsmodels>=0.14"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"repseq.data" = ["*.csv"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -955,10 +955,43 @@ def run_tigger(
 # ---------------------------------------------------------------------------
 
 def genotype_v_call(df: pd.DataFrame, col_v: str = "v_call") -> pd.DataFrame:
-    """Backward-compatible shim: just copy v_call to v_call_genotyped.
+    """Add ``v_call_genotyped``, filling missing calls from the gene consensus.
 
-    Use run_tigger() for full TIgGER functionality.
+    A frequency surrogate for genotyping, kept for callers that predate
+    :func:`run_tigger` -- which is what to use for actual TIgGER behaviour.
+
+    A missing call is filled with the most common allele of its own gene, or
+    with the repertoire's most common allele when the gene gives no clue.
+    Missing values have to be handled rather than coerced: ``astype(str)``
+    turns NaN into the string "None", which then flows into clone grouping and
+    germline lookup as though it were an allele name.
     """
     out = df.copy()
-    out["v_call_genotyped"] = out[col_v].astype(str).apply(_primary_allele)
+    if col_v not in out.columns:
+        out["v_call_genotyped"] = np.nan
+        return out
+    if out.empty:
+        out["v_call_genotyped"] = pd.Series(dtype=object)
+        return out
+
+    calls = out[col_v]
+    missing = calls.isna() | calls.astype(str).str.strip().isin(
+        {"", "None", "nan", "NA", "NaN"}
+    )
+    genes = calls.where(~missing).astype(object).map(
+        lambda v: _strip_allele(str(v)) if v is not None and v == v else None
+    )
+
+    present = calls[~missing].astype(str)
+    consensus = {
+        gene: group.value_counts().index[0]
+        for gene, group in present.groupby(genes[~missing])
+        if len(group)
+    }
+    fallback = present.value_counts().index[0] if len(present) else np.nan
+
+    out["v_call_genotyped"] = [
+        (consensus.get(g, fallback) if miss else str(v))
+        for v, g, miss in zip(calls, genes, missing)
+    ]
     return out
