@@ -47,14 +47,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--minSeqsNovel", dest="min_seqs_novel", type=int,
                         default=MIN_SEQS_FOR_NOVEL,
                         help="Min unmutated sequences to support a novel allele (default: 5).")
-    # Unused by the regression test that findNovelAlleles now runs; kept so
-    # existing call sites do not break.
+    # These three describe an approach findNovelAlleles no longer takes: it
+    # regresses each position's mutation rate against total mutation count and
+    # tests the intercept, so there is no SNP-frequency window, and genotyping
+    # accumulates alleles to fraction_to_explain rather than applying a fixed
+    # frequency floor. They are accepted and ignored so existing call sites do
+    # not break, and say so rather than appearing adjustable.
     parser.add_argument("--snpFreqMin", dest="snp_freq_min", type=float, default=0.25,
-                        help="Min SNP frequency to call a novel allele (default: 0.25).")
+                        help="(ignored) Min SNP frequency to call a novel allele (default: 0.25).")
     parser.add_argument("--snpFreqMax", dest="snp_freq_max", type=float, default=0.75,
-                        help="Max SNP frequency to call a novel allele (default: 0.75).")
+                        help="(ignored) Max SNP frequency to call a novel allele (default: 0.75).")
     parser.add_argument("--minFreqGenotype", dest="min_freq_genotype", type=float, default=0.125,
-                        help="Min allele frequency in unmutated seqs to include in genotype (default: 0.125).")
+                        help="(ignored) Min allele frequency in unmutated seqs to include in genotype (default: 0.125).")
     parser.add_argument("--unmutatedMax", dest="unmutated_max", type=int, default=0,
                         help="Max V-region mismatches to consider a sequence unmutated (default: 0).")
     # Legacy compat args (ignored but accepted)
@@ -111,6 +115,17 @@ def run_python_engine(args: argparse.Namespace) -> None:
             # Light chains: TIgGER only genotypes V genes, so run_tigger works for both.
             # Novel allele detection is typically heavy-chain only.
             find_novel = parse_bool(args.find_novel) and mode == "heavy"
+
+            for flag, value, default in (
+                ("--snpFreqMin", args.snp_freq_min, 0.25),
+                ("--snpFreqMax", args.snp_freq_max, 0.75),
+                ("--minFreqGenotype", args.min_freq_genotype, 0.125),
+            ):
+                if value != default:
+                    log.warning(
+                        "%s=%s ignored: it belongs to an approach findNovelAlleles "
+                        "no longer takes (see its docstring)", flag, value,
+                    )
 
             db_out, genotype, novel_alleles, genotype_table = run_tigger(
                 df=db,

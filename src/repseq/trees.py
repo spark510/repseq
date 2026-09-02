@@ -137,8 +137,13 @@ def format_clones(
         if len(group) < min_seq:
             continue
 
-        # Get sequences
-        seqs = {}
+        # Get sequences. Ids are keys, so a repeated sequence_id -- which
+        # concatenating samples readily produces -- silently overwrote the
+        # earlier sequence, and a two-row clone could then fall under min_seq
+        # and be dropped entirely. Suffix the repeats so both survive with
+        # distinguishable tip labels.
+        seqs: dict[str, str] = {}
+        n_renamed = 0
         for _, row in group.iterrows():
             sid = str(row.get(id_col, ""))
             seq = str(row.get(seq_col, ""))
@@ -148,7 +153,18 @@ def format_clones(
                     n_count = seq.upper().count("N")
                     if n_count > max_mask:
                         continue
+                if sid in seqs:
+                    n_renamed += 1
+                    suffix = 2
+                    while f"{sid}_dup{suffix}" in seqs:
+                        suffix += 1
+                    sid = f"{sid}_dup{suffix}"
                 seqs[sid] = seq
+        if n_renamed:
+            log.warning(
+                "clone %s: %d duplicate %s value(s); suffixed so no sequence is "
+                "lost from the tree", clone_id, n_renamed, id_col,
+            )
 
         if len(seqs) < min_seq:
             continue

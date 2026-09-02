@@ -164,18 +164,19 @@ def collapse_duplicates(
     # vectorized groupby.agg collapses every cluster (far faster than a
     # per-group Python aggregation, which is dominated by pandas scalar access).
     cluster_ids = np.empty(len(grp_frame), dtype=object)
-    # Address rows by position, not by index label. A duplicated index -- which
-    # any concat with ignore_index=False can produce -- collapsed a label to a
-    # single position, leaving the other rows unlabelled and merging distinct
-    # sequences into one.
-    pos = pd.Series(np.arange(len(grp_frame)), index=grp_frame.index)
-    for gkey, group in grp_frame.groupby("__grpkey__", sort=False, dropna=False):
-        labels = _wildcard_cluster(group[col_seq].astype(str).tolist())
-        positions = pos.loc[group.index]
-        if isinstance(positions, pd.Series):
-            positions = positions.to_numpy()
-        for lab, i in zip(labels, np.atleast_1d(positions)):
-            cluster_ids[int(i)] = (gkey, lab)
+    # Group by position, never by index label. A duplicated label -- which any
+    # concat with ignore_index=False produces -- makes a label-based lookup
+    # return the wrong number of rows, so sequences in different clones that
+    # happened to share a label were merged and the rest vanished.
+    positions = np.arange(len(grp_frame))
+    seq_vals = grp_frame[col_seq].astype(str).to_numpy()
+    for gkey, idx in grp_frame.groupby(
+        "__grpkey__", sort=False, dropna=False
+    ).indices.items():
+        idx = np.asarray(idx, dtype=int)
+        labels = _wildcard_cluster([seq_vals[i] for i in idx])
+        for lab, i in zip(labels, idx):
+            cluster_ids[positions[i]] = (gkey, lab)
     grp_frame["__cluster__"] = cluster_ids
 
     # Order rows so the fewest-N representative of col_seq is first per cluster,
