@@ -166,9 +166,21 @@ def format_clones(
         seqs = {k: v.ljust(max_len, "N")[:max_len] for k, v in seqs.items()}
 
         # V/J gene
-        v_gene = group[v_col].mode().iloc[0] if v_col in group.columns else ""
-        j_gene = group[j_col].mode().iloc[0] if j_col in group.columns else ""
-        junc_len = int(group[junc_len_col].mode().iloc[0]) if junc_len_col in group.columns else 0
+        # mode() of an all-missing column is empty, so .iloc[0] raised and took
+        # the whole run down over metadata that is only descriptive here.
+        def _mode(col, default):
+            if col not in group.columns:
+                return default
+            m = group[col].dropna().mode()
+            return m.iloc[0] if len(m) else default
+
+        v_gene = _mode(v_col, "")
+        j_gene = _mode(j_col, "")
+        junc_raw = _mode(junc_len_col, 0)
+        try:
+            junc_len = int(junc_raw)
+        except (TypeError, ValueError):
+            junc_len = 0
 
         clones.append(CloneData(
             clone_id=str(clone_id),
@@ -877,7 +889,16 @@ def run_tree_pipeline(
 
     # Summary
     rows = []
-    for clone, tree in zip(clones, trees):
+    # trees drops the clones whose build failed, so zipping it against the full
+    # clone list pairs each surviving tree with the wrong clone's metadata from
+    # the first failure onward. Match on the id the tree carries instead.
+    by_id = {c.clone_id: c for c in clones}
+    for tree in trees:
+        clone = by_id.get(getattr(tree, "clone_id", None))
+        if clone is None:
+            log.warning("tree %r has no matching clone; skipped in the summary",
+                        getattr(tree, "clone_id", "?"))
+            continue
         rows.append({
             "clone_id": clone.clone_id,
             "n_seqs": len(clone.sequences),

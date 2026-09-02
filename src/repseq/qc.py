@@ -839,11 +839,15 @@ def check_cross_sample_contamination(
     sample_keys: dict[str, set] = {}
     for sample_id, df in dfs.items():
         keys = set()
-        seq_s = df[col_seq].astype(str)
-        umi_s = df[umi_col].astype(str)
-        for seq, umi in zip(seq_s, umi_s):
-            if seq and seq not in ("nan", ""):
-                keys.add((umi, seq))
+        # A missing UMI is not a UMI. Coercing NaN to the string "nan" makes
+        # every unbarcoded row in one sample match every unbarcoded row in
+        # another, and under drop_minor one of them is then deleted.
+        bad = {"", "nan", "none", "na", "<na>"}
+        for seq, umi in zip(df[col_seq], df[umi_col]):
+            seq_s, umi_s = str(seq), str(umi)
+            if seq_s.strip().lower() in bad or umi_s.strip().lower() in bad:
+                continue
+            keys.add((umi_s, seq_s))
         sample_keys[sample_id] = keys
 
     results = []
@@ -899,7 +903,14 @@ def drop_contaminant_minor_copies(
                 "the comparison", sample_id, col_umi, col_seq,
             )
             continue
-        keys[sample_id] = df[col_umi].astype(str) + "|" + df[col_seq].astype(str)
+        # Same rule as the diagnosis: a missing UMI or sequence is not an
+        # identity, and must never make two rows look like one molecule.
+        umi_s = df[col_umi].astype(str)
+        seq_s = df[col_seq].astype(str)
+        bad = {"", "nan", "none", "na", "<na>"}
+        usable = ~(umi_s.str.strip().str.lower().isin(bad)
+                   | seq_s.str.strip().str.lower().isin(bad))
+        keys[sample_id] = (umi_s + "|" + seq_s).where(usable)
 
     if len(keys) < 2:
         log.warning(
@@ -914,7 +925,7 @@ def drop_contaminant_minor_copies(
 
     for i, s1 in enumerate(samples):
         for s2 in samples[i + 1:]:
-            shared = set(keys[s1]) & set(keys[s2])
+            shared = set(keys[s1].dropna()) & set(keys[s2].dropna())
             if not shared:
                 continue
             m1 = dfs[s1][keys[s1].isin(shared)]
@@ -930,6 +941,12 @@ def drop_contaminant_minor_copies(
                     n1 = float(dfs[s1].at[idx1, col_reads])
                     n2 = float(dfs[s2].at[idx2, col_reads])
                 except (KeyError, TypeError, ValueError):
+                    continue
+                # NaN survives float() and then loses every comparison, so the
+                # second sample was picked as loser unconditionally and dropped
+                # with NaN recorded as its read count. Without usable counts
+                # there is no evidence for which side is real: keep both.
+                if not (np.isfinite(n1) and np.isfinite(n2)):
                     continue
                 hi, lo = max(n1, n2), min(n1, n2)
                 if lo <= 0 or hi / lo < min_ratio:

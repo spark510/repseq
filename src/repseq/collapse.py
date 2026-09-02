@@ -29,11 +29,68 @@ def _make_unique(vec: Sequence[str]) -> list[str]:
     return out
 
 
+_NON_INFORMATIVE = set("N-.?")
+
+
 def _seq_quality_score(seq: str) -> int:
     """Count non-informative characters (N, -, ., ?) in a sequence.
     Lower score = better quality.
     """
     return sum(1 for ch in str(seq).upper() if ch not in ACGT)
+
+
+def _seqs_compatible(a: str, b: str) -> bool:
+    """Two sequences are duplicates if they match wherever both are informative.
+
+    Mirrors alakazam::collapseDuplicates(ignore=c('N','-','.','?')): a
+    non-informative character acts as a wildcard. Sequences of different length
+    are never collapsed (R keeps them separate and warns).
+    """
+    a = str(a).upper()
+    b = str(b).upper()
+    if len(a) != len(b):
+        return False
+    for ca, cb in zip(a, b):
+        if ca in _NON_INFORMATIVE or cb in _NON_INFORMATIVE:
+            continue
+        if ca != cb:
+            return False
+    return True
+
+
+def _wildcard_cluster(seqs: list[str]) -> list[int]:
+    """Cluster duplicate sequences by N-wildcard compatibility (representative-based).
+
+    A sequence joins a cluster only if it is compatible with that cluster's
+    **representative** (the highest-quality / fewest-non-informative member),
+    not with *any* member. This avoids single-linkage over-collapse, where a
+    wildcard-heavy sequence transitively chains together genuinely different
+    sequences — e.g. ``ACGT`` + ``NNNN`` + ``ACGA`` must NOT all merge because
+    ``ACGT`` and ``ACGA`` differ; the old union-find merged all three.
+
+    Mirrors alakazam::collapseDuplicates, which assigns each sequence to a
+    representative rather than taking the transitive closure. Returns a list of
+    cluster labels (one per input sequence).
+    """
+    n = len(seqs)
+    labels = [-1] * n
+    reps: list[tuple[int, str]] = []  # (cluster_id, representative sequence)
+    # Process best quality first (fewest N/gaps) so it becomes the representative.
+    order = sorted(range(n), key=lambda i: _seq_quality_score(seqs[i]))
+    next_id = 0
+    for i in order:
+        s = seqs[i]
+        assigned = None
+        for cid, rep in reps:
+            if _seqs_compatible(s, rep):
+                assigned = cid
+                break
+        if assigned is None:
+            assigned = next_id
+            reps.append((next_id, s))
+            next_id += 1
+        labels[i] = assigned
+    return labels
 
 
 def collapse_duplicates(
@@ -75,53 +132,78 @@ def collapse_duplicates(
         preserve_df = work.loc[keep]
         collapse_df = work.loc[~keep]
 
-    # Build groupby keys
-    key_cols = [col_clone, col_seq]
+    # Base grouping key: clone + distinct columns (NOT the sequence — duplicate
+    # sequences are matched within a base group via N-wildcard compatibility).
+    # NaN keys are preserved (filled with a sentinel) so rows are not silently
+    # dropped, matching R which treats NA as a distinct value.
+    base_keys = [col_clone]
     if col_distinct_vec:
-        key_cols.extend([c for c in col_distinct_vec if c in collapse_df.columns])
+        base_keys.extend([c for c in col_distinct_vec if c in collapse_df.columns])
 
     if collapse_df.empty:
         out = preserve_df.copy()
         out["collapse_count"] = 1
         return out
 
+    _NA_SENTINEL = "__NA__"
+    grp_frame = collapse_df.copy()
+    grp_frame["__grpkey__"] = (
+        grp_frame[base_keys].astype(object).where(grp_frame[base_keys].notna(), _NA_SENTINEL)
+        .astype(str).agg("\x1f".join, axis=1)
+    )
+
     # Build aggregation dict
     num_set = set(col_num_fields) if col_num_fields else set()
     text_set = set(col_text_fields) if col_text_fields else set()
     seq_set = set(col_seq_fields) if col_seq_fields else set()
+    # The primary sequence column is collapsed on, with N-wildcard representative.
+    seq_set = seq_set | {col_seq}
 
-    def _agg_group(group: pd.DataFrame) -> dict:
-        """Aggregate a single group of duplicate rows."""
-        result = {}
-        result["collapse_count"] = len(group)
+    # Assign a global cluster id: within each base group, cluster rows by
+    # N-wildcard sequence compatibility. This is done once, then a single
+    # vectorized groupby.agg collapses every cluster (far faster than a
+    # per-group Python aggregation, which is dominated by pandas scalar access).
+    cluster_ids = np.empty(len(grp_frame), dtype=object)
+    # Address rows by position, not by index label. A duplicated index -- which
+    # any concat with ignore_index=False can produce -- collapsed a label to a
+    # single position, leaving the other rows unlabelled and merging distinct
+    # sequences into one.
+    pos = pd.Series(np.arange(len(grp_frame)), index=grp_frame.index)
+    for gkey, group in grp_frame.groupby("__grpkey__", sort=False, dropna=False):
+        labels = _wildcard_cluster(group[col_seq].astype(str).tolist())
+        positions = pos.loc[group.index]
+        if isinstance(positions, pd.Series):
+            positions = positions.to_numpy()
+        for lab, i in zip(labels, np.atleast_1d(positions)):
+            cluster_ids[int(i)] = (gkey, lab)
+    grp_frame["__cluster__"] = cluster_ids
 
-        for c in group.columns:
-            if c in key_cols:
-                result[c] = group[c].iloc[0]
-                continue
+    # Order rows so the fewest-N representative of col_seq is first per cluster,
+    # so 'first' aggregation yields the representative row's values.
+    grp_frame["__qual__"] = grp_frame[col_seq].astype(str).map(_seq_quality_score)
+    grp_frame = grp_frame.sort_values("__qual__", kind="stable")
 
-            if c in num_set:
-                result[c] = group[c].sum()
-            elif c in text_set:
-                vals = group[c].dropna().astype(str)
-                vals = vals[vals != ""]
-                result[c] = ",".join(pd.unique(vals)) if len(vals) > 0 else ""
-            elif c in seq_set:
-                # Pick the sequence with fewest non-informative characters
-                scores = group[c].apply(_seq_quality_score)
-                best_idx = scores.idxmin()
-                result[c] = group[c].loc[best_idx]
-            else:
-                result[c] = group[c].iloc[0]
+    data_cols = [c for c in collapse_df.columns]
 
-        return result
+    def _join_unique(s: pd.Series) -> str:
+        vals = s.dropna().astype(str)
+        vals = vals[vals != ""]
+        return ",".join(pd.unique(vals)) if len(vals) else ""
 
-    # Group and aggregate
-    rows = []
-    for _, group in collapse_df.groupby(key_cols, sort=False):
-        rows.append(_agg_group(group))
+    agg_map = {}
+    for c in data_cols:
+        if c in num_set:
+            agg_map[c] = "sum"
+        elif c in text_set:
+            agg_map[c] = _join_unique
+        else:
+            # base keys, seq columns (representative via sort), and all others
+            agg_map[c] = "first"
 
-    out = pd.DataFrame(rows)
+    gb = grp_frame.groupby("__cluster__", sort=False)
+    out = gb.agg(agg_map)
+    out["collapse_count"] = gb.size().values
+    out = out.reset_index(drop=True)
 
     # Recombine with preserved rows
     if not preserve_df.empty:
@@ -154,9 +236,9 @@ def verify_collapse(
     the number of rows equals the number of unique (sequence, distinct-cols)
     combinations.
     """
-    key_cols = [col_clone, col_seq]
+    base_keys = [col_clone]
     if col_distinct_vec:
-        key_cols.extend([c for c in col_distinct_vec if c in original.columns])
+        base_keys.extend([c for c in col_distinct_vec if c in original.columns])
 
     # Filter out preserved rows from both
     if col_preserve and val_preserve_vec:
@@ -170,8 +252,12 @@ def verify_collapse(
         orig_work = original
         coll_work = collapsed
 
-    # Expected: number of unique key combinations in original
-    expected = orig_work.groupby(key_cols, sort=False).ngroups
+    # Expected number of collapsed rows = sum over base groups of the number of
+    # N-wildcard compatibility clusters (matching collapse_duplicates' grouping).
+    expected = 0
+    for _, group in orig_work.groupby(base_keys, sort=False, dropna=False):
+        seqs = group[col_seq].astype(str).tolist()
+        expected += len(set(_wildcard_cluster(seqs)))
     actual = len(coll_work)
 
     if expected != actual:

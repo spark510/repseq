@@ -128,3 +128,46 @@ def test_umi_column_must_exist_in_every_sample(caplog):
         res = check_cross_sample_contamination({"s1": a, "s2": b})
     assert res.empty
     assert "no UMI column present in every sample" in caplog.text
+
+
+import numpy as np
+
+
+def test_missing_umi_is_not_an_identity():
+    """Regression: NaN became the string "nan" and matched across samples.
+
+    Every unbarcoded row in one sample then looked like the same molecule as
+    every unbarcoded row in another, and drop_minor deleted one of them.
+    """
+    a = pd.DataFrame([{"sequence_id": np.nan, "sequence_alignment": "ACGT",
+                       "consensus_count": 100}])
+    b = pd.DataFrame([{"sequence_id": np.nan, "sequence_alignment": "ACGT",
+                       "consensus_count": 1}])
+
+    assert check_cross_sample_contamination({"s1": a, "s2": b}).empty
+    out, dropped = drop_contaminant_minor_copies({"s1": a, "s2": b})
+    assert dropped.empty
+    assert len(out["s1"]) == 1 and len(out["s2"]) == 1
+
+
+def test_missing_sequence_is_not_an_identity():
+    a = pd.DataFrame([{"sequence_id": "AAA", "sequence_alignment": np.nan,
+                       "consensus_count": 100}])
+    b = pd.DataFrame([{"sequence_id": "AAA", "sequence_alignment": np.nan,
+                       "consensus_count": 1}])
+    assert check_cross_sample_contamination({"s1": a, "s2": b}).empty
+
+
+def test_missing_read_count_keeps_both_copies():
+    """Regression: float(NaN) does not raise, and then loses every comparison.
+
+    The second sample was picked as loser unconditionally and dropped, with
+    NaN recorded as the read count that justified it -- while the docstring
+    promised both copies would be kept.
+    """
+    a = pd.DataFrame([row("AAA", "ACGT", np.nan)])
+    b = pd.DataFrame([row("AAA", "ACGT", 2)])
+
+    out, dropped = drop_contaminant_minor_copies({"s1": a, "s2": b})
+    assert dropped.empty
+    assert len(out["s1"]) == 1 and len(out["s2"]) == 1
