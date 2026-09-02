@@ -147,7 +147,9 @@ def main(argv: list[str] | None = None) -> None:
         kws = [k.strip() for k in args.keywords.split(",") if k.strip()]
         summary = add_keyword_counts(summary, db, kws, args.keyword_col,
                                      join_key=args.col_clone)
-        category_cols += kws
+        # add_keyword_counts names the column with spaces replaced, so the
+        # category list has to use the column name, not the raw keyword.
+        category_cols += [k.replace(" ", "_") for k in kws]
 
     if args.list_categories:
         print("Categories from --color-by " + args.color_by + ":")
@@ -198,9 +200,13 @@ def main(argv: list[str] | None = None) -> None:
     summary = counts_to_dict(summary, category_cols)
 
     thresholds = [float(t) for t in args.size_thresholds.split(",") if t.strip()]
+    # scale_factor must match the renderer's cell_scale: packing sizes each
+    # clone's radius from it, so a different value there makes the patches
+    # overlap by exactly the ratio between the two.
     layout = pack_clones(
         summary, col_clone=args.col_clone, size_thresholds=thresholds,
         gap=args.gap, center_gap=args.center_gap, center_count=args.center_count,
+        scale_factor=args.cell_scale,
     )
 
     if args.label:

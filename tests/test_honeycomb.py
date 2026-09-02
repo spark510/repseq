@@ -198,3 +198,31 @@ def test_plot_labels_only_non_empty_values():
 def test_plot_rejects_empty_layout():
     with pytest.raises(ValueError, match="empty"):
         plot_honeycomb(pd.DataFrame(), {"a": "#000000"})
+
+
+def test_cell_scale_reaches_the_packer():
+    """Regression: --cell-scale only reached the renderer.
+
+    Packing sizes each clone's radius from scale_factor, so leaving it at the
+    default while drawing larger cells makes neighbouring patches overlap.
+    """
+    summary = _summary([20, 20, 20])
+    small = pack_clones(summary, scale_factor=0.4)
+    large = pack_clones(summary, scale_factor=1.2)
+    assert (large["r"] > small["r"]).all()
+
+    for layout in (small, large):
+        xy, r = layout[["gx", "gy"]].values, layout["r"].values
+        for i in range(len(xy)):
+            for j in range(i + 1, len(xy)):
+                assert np.hypot(*(xy[i] - xy[j])) >= r[i] + r[j] - 1e-6
+
+
+def test_keyword_with_a_space_becomes_a_usable_category():
+    """add_keyword_counts renames the column; the category list must follow."""
+    seqs = pd.DataFrame({"clone_id": ["c1", "c1"], "binding": ["influenza A", "RSV"]})
+    summary = pd.DataFrame({"clone_id": ["c1"], "clone_size": [2]})
+    out = add_keyword_counts(summary, seqs, ["influenza A"], "binding")
+
+    assert "influenza_A" in out.columns
+    counts_to_dict(out, ["influenza_A"])          # must not raise

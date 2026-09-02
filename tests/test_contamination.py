@@ -97,3 +97,34 @@ def test_read_count_column_is_not_mistaken_for_the_umi():
     a = pd.DataFrame([row("AAA", "ACGT", 100)])
     b = pd.DataFrame([row("ZZZ", "ACGT", 100)])
     assert check_cross_sample_contamination({"s1": a, "s2": b}).empty
+
+
+def test_one_sample_without_the_columns_does_not_abort_the_batch():
+    """Regression: the check returned from inside the per-sample loop.
+
+    That abandoned every other pair while the message said one sample was
+    being skipped, so contamination between the usable samples went unseen.
+    """
+    a = pd.DataFrame([row("AAA", "ACGT", 200)])
+    b = pd.DataFrame([row("AAA", "ACGT", 2)])
+    broken = pd.DataFrame([{"something_else": 1}])
+
+    out, dropped = drop_contaminant_minor_copies({"s1": a, "s2": b, "bad": broken})
+    assert len(dropped) == 1, "s1/s2 must still be compared"
+    assert len(out["s2"]) == 0 and len(out["s1"]) == 1
+    assert out["bad"].equals(broken), "the unusable sample is passed through"
+
+
+def test_umi_column_must_exist_in_every_sample(caplog):
+    """Regression: a column present in only some samples was accepted.
+
+    The others then matched on sequence alone, which one donor shares across
+    tissues by design -- reporting real biology as contamination.
+    """
+    a = pd.DataFrame([{"sequence_id": "AAA", "sequence_alignment": "ACGT"}])
+    b = pd.DataFrame([{"sequence_alignment": "ACGT"}])          # no sequence_id
+
+    with caplog.at_level("WARNING"):
+        res = check_cross_sample_contamination({"s1": a, "s2": b})
+    assert res.empty
+    assert "no UMI column present in every sample" in caplog.text

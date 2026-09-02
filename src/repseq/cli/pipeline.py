@@ -846,10 +846,20 @@ class BCRWorkflow:
             # same config picked atleast-2 and analysed a different (5x smaller)
             # set of sequences.
             presto_dir = c.data_dir() / "presto" / sample_id
-            if c.presto_min_reads > 1:
-                name = f"{sample_id}-final_collapse-unique_atleast-{c.presto_min_reads}.fasta"
-            else:
+            if c.presto_min_reads == 1:
                 name = f"{sample_id}-final_collapse-unique.fasta"
+            elif c.presto_min_reads == 2:
+                name = f"{sample_id}-final_collapse-unique_atleast-2.fasta"
+            else:
+                # preprocess splits at 2 (SplitSeq --num 2 in bulk_abseq) and
+                # converts only those two outputs to FASTA, so any other value
+                # names a file that will never exist -- and annotate would fail
+                # with a missing input long after preprocess finished.
+                raise SystemExit(
+                    f"ERROR: presto_min_reads={c.presto_min_reads} is not "
+                    "available. pRESTO writes only the unfiltered set (1) and "
+                    "the at-least-2 subset (2)."
+                )
             return [sample_id, str(presto_dir / name), eff_type, ""]
 
         fn = row.get("filename", "")
@@ -2170,11 +2180,37 @@ class BCRWorkflow:
                 "A novel or renamed allele would have no germline here.", stock.name,
             )
             return stock
-        if len(candidates) > 1:
-            log.warning("[create_germlines] %d genotype V FASTAs found; using %s",
-                        len(candidates), candidates[0].name)
-        log.info("[create_germlines] V germlines from %s", candidates[0].name)
-        return candidates[0]
+        if len(candidates) == 1:
+            log.info("[create_germlines] V germlines from %s", candidates[0].name)
+            return candidates[0]
+
+        # create_germlines runs once for every subject in subj_info, but takes a
+        # single V reference. Handing it one subject's file would leave every
+        # other subject's novel alleles without a germline, dropping their rows
+        # -- the very failure this function exists to prevent. Merge instead:
+        # a novel allele's name encodes its gene and substitutions, so the same
+        # name from two subjects is the same sequence, and the reference part is
+        # identical across files.
+        from repseq.tigger import _load_imgt_references, write_genotype_fasta
+
+        merged: dict[str, str] = {}
+        conflicts: list[str] = []
+        for path in candidates:
+            for name, seq in _load_imgt_references(path).items():
+                if name in merged and merged[name] != seq:
+                    conflicts.append(name)
+                merged[name] = seq
+        if conflicts:
+            log.warning(
+                "[create_germlines] %d allele name(s) differ between subjects' "
+                "genotype FASTAs (e.g. %s); the last one read wins",
+                len(conflicts), ", ".join(sorted(set(conflicts))[:3]),
+            )
+        out = c.data_dir() / "tigger" / f"genotype_v_{mode}_merged.fasta"
+        write_genotype_fasta(out, merged)
+        log.info("[create_germlines] V germlines from %d subject files -> %s",
+                 len(candidates), out.name)
+        return out
 
     def create_germlines(self, *, dry_run: bool = False) -> None:
         c = self.config

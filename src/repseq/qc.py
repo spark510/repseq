@@ -815,18 +815,29 @@ def check_cross_sample_contamination(
     Returns:
         Pairwise overlap counts, empty when clean.
     """
-    # Build (umi, seq) fingerprint per sample
+    # The UMI column has to exist in EVERY sample. Picking one that only some
+    # samples carry, and substituting "" for the rest, matches those samples on
+    # sequence alone -- which the same donor shares across tissues by design, so
+    # it reports genuine biology as contamination.
     umi_col = None
     for alt in [col_umi, "sequence_id", "umis", "consensus_count"]:
-        if any(alt in df.columns for df in dfs.values()):
+        if alt and all(alt in df.columns for df in dfs.values()):
             umi_col = alt
             break
+    if umi_col is None:
+        log.warning(
+            "check_cross_sample_contamination: no UMI column present in every "
+            "sample (looked for %s); cannot distinguish a shared molecule from "
+            "a shared clone, so no comparison was made",
+            ", ".join(dict.fromkeys([col_umi, "sequence_id", "umis", "consensus_count"])),
+        )
+        return pd.DataFrame()
 
     sample_keys: dict[str, set] = {}
     for sample_id, df in dfs.items():
         keys = set()
         seq_s = df[col_seq].astype(str)
-        umi_s = df[umi_col].astype(str) if umi_col and umi_col in df.columns else pd.Series("", index=df.index)
+        umi_s = df[umi_col].astype(str)
         for seq, umi in zip(seq_s, umi_s):
             if seq and seq not in ("nan", ""):
                 keys.add((umi, seq))
@@ -877,16 +888,26 @@ def drop_contaminant_minor_copies(
     keys: dict[str, pd.Series] = {}
     for sample_id, df in dfs.items():
         if col_seq not in df.columns or col_umi not in df.columns:
+            # Skip this sample only. Returning here abandoned the whole batch
+            # while the message said one sample was being skipped, so every
+            # other pair silently went unchecked.
             log.warning(
-                "drop_contaminant_minor_copies: %s lacks %s/%s; skipping",
-                sample_id, col_umi, col_seq,
+                "drop_contaminant_minor_copies: %s lacks %s/%s; excluded from "
+                "the comparison", sample_id, col_umi, col_seq,
             )
-            return dfs, pd.DataFrame()
+            continue
         keys[sample_id] = df[col_umi].astype(str) + "|" + df[col_seq].astype(str)
+
+    if len(keys) < 2:
+        log.warning(
+            "drop_contaminant_minor_copies: fewer than 2 usable samples; "
+            "nothing to compare"
+        )
+        return dfs, pd.DataFrame()
 
     drop_idx: dict[str, set] = {s: set() for s in dfs}
     records: list[dict] = []
-    samples = sorted(dfs)
+    samples = sorted(keys)
 
     for i, s1 in enumerate(samples):
         for s2 in samples[i + 1:]:
