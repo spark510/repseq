@@ -1,0 +1,49 @@
+# SNU10 adenoid/tonsil bulk BCR + SNU08's 1024 monoclonal antibody heavy chains
+# (reused as-is, to look for clones shared with SNU10's own repertoire).
+#
+# Mirrors pipeline_config_snu08_adto_mab.yml exactly (same AbSeq protocol,
+# same primers, same clone_threshold/segment_limits), pointed at SNU10's raw
+# FASTQ (data/HN00270958/) and the SNU08 mAb FASTA/decision file. IMGT
+# release pinned to 202518-3 so this run is directly comparable to SNU08's.
+# The companion pipeline_config_snu10_adto_mab_latest.yml runs the identical
+# samplesheet against IMGT 202631-1 for comparison.
+
+run_id: "snu10_adto_mab"
+run_type: "bulk"
+dataset_root: "/home/scpark/repseq/output"
+
+conda_env: "repseq"
+
+samplesheet: "/home/scpark/repseq/data/adto_bulk_bcr/samplesheet_SNU10_adto_bulk_mab.csv"
+input_type: "fastq"
+
+igblast_dirname: "igblast_db_202518-3"
+imgt_release: "IMGT_vquest_release202518-3"
+species: "Homo_sapiens"
+locus: "IG"
+organism: "human"
+seqtype: "Ig"
+imgt_v: "imgt_human_ig_v"
+imgt_d: "imgt_human_ig_d"
+imgt_j: "imgt_human_ig_j"
+
+run_igblast: true
+annotate_c: false          # bulk: isotype comes from path_ic, not Cell Ranger
+clone_threshold: "0.15"
+heavy_segment_limits: "19,312"
+nproc: 4
+
+run_collapse: true
+run_tigger: true
+
+preprocess:
+  protocol: "abseq"
+  sample_workers: 3
+  primer_r1: "/home/scpark/repseq/protocols/AbSeq/AbSeq_R1_Human_IG_Primers.fasta"
+  primer_r2: "/home/scpark/repseq/protocols/AbSeq/AbSeq_R2_TS.fasta"
+  path_ic:   "/home/scpark/repseq/protocols/AbSeq/AbSeq_Human_IG_InternalCRegion.fasta"
+  ref_v:     "/home/scpark/repseq/output/ref_germline/imgt_select/IMGT_vquest_release202518-3/Homo_sapiens/IG/concat_no_dup_V.fasta"
+  mp_uidlen: 17
+  run_phix_removal: "false"
+  phix_exists: "false"
+  coord: "illumina"

@@ -14,21 +14,6 @@ import pandas as pd
 from repseq.utils import ACGT
 
 
-def _make_unique(vec: Sequence[str]) -> list[str]:
-    """Make entries unique by appending _1, _2, ... to duplicates."""
-    counts: dict[str, int] = {}
-    out: list[str] = []
-    for v in vec:
-        v = str(v)
-        if v in counts:
-            counts[v] += 1
-            out.append(f"{v}_{counts[v]}")
-        else:
-            counts[v] = 0
-            out.append(v)
-    return out
-
-
 _NON_INFORMATIVE = set("N-.?")
 
 
@@ -121,36 +106,50 @@ def collapse_duplicates(
 
     Returns:
         Collapsed dataframe with 'collapse_count' column added.
+
+    Raises:
+        ValueError: a column named in ``col_distinct_vec``, ``col_preserve``,
+            ``col_num_fields`` or ``col_text_fields`` is not in ``df``. These
+            are user-specified, not optional discovery -- a typo (e.g.
+            ``col_distinct_vec=["sampel_id"]``) used to be silently dropped,
+            which for ``col_distinct_vec`` means rows that should stay
+            separate (different real sample_id) get collapsed together
+            instead.
     """
     work = df
+
+    requested_missing = {
+        "col_distinct_vec": [c for c in (col_distinct_vec or []) if c not in work.columns],
+        "col_num_fields": [c for c in (col_num_fields or []) if c not in work.columns],
+        "col_text_fields": [c for c in (col_text_fields or []) if c not in work.columns],
+    }
+    if col_preserve and col_preserve not in work.columns:
+        requested_missing["col_preserve"] = [col_preserve]
+    requested_missing = {k: v for k, v in requested_missing.items() if v}
+    if requested_missing:
+        raise ValueError(
+            f"collapse_duplicates: requested column(s) not in the input: "
+            f"{requested_missing}"
+        )
 
     # Separate preserved rows
     preserve_df = pd.DataFrame(columns=work.columns)
     collapse_df = work
-    if col_preserve and val_preserve_vec and col_preserve in work.columns:
+    if col_preserve and val_preserve_vec:
         keep = work[col_preserve].astype(str).isin([str(v) for v in val_preserve_vec])
         preserve_df = work.loc[keep]
         collapse_df = work.loc[~keep]
 
     # Base grouping key: clone + distinct columns (NOT the sequence — duplicate
     # sequences are matched within a base group via N-wildcard compatibility).
-    # NaN keys are preserved (filled with a sentinel) so rows are not silently
-    # dropped, matching R which treats NA as a distinct value.
-    base_keys = [col_clone]
-    if col_distinct_vec:
-        base_keys.extend([c for c in col_distinct_vec if c in collapse_df.columns])
+    base_keys = [col_clone] + list(col_distinct_vec or [])
 
     if collapse_df.empty:
         out = preserve_df.copy()
         out["collapse_count"] = 1
         return out
 
-    _NA_SENTINEL = "__NA__"
     grp_frame = collapse_df.copy()
-    grp_frame["__grpkey__"] = (
-        grp_frame[base_keys].astype(object).where(grp_frame[base_keys].notna(), _NA_SENTINEL)
-        .astype(str).agg("\x1f".join, axis=1)
-    )
 
     # Build aggregation dict
     num_set = set(col_num_fields) if col_num_fields else set()
@@ -158,6 +157,21 @@ def collapse_duplicates(
     seq_set = set(col_seq_fields) if col_seq_fields else set()
     # The primary sequence column is collapsed on, with N-wildcard representative.
     seq_set = seq_set | {col_seq}
+
+    # A col_num_fields column that isn't already numeric dtype (e.g. read from
+    # a TSV as object/string) aggregates with "sum" below, which on strings is
+    # Python's + operator -- concatenation ("2" + "3" == "23"), not addition.
+    # Coerced explicitly, with errors="raise", so a genuinely non-numeric
+    # value in a column the caller declared numeric fails loudly instead of
+    # silently producing string-concatenated garbage.
+    for c in num_set:
+        try:
+            grp_frame[c] = pd.to_numeric(grp_frame[c])
+        except (ValueError, TypeError) as e:
+            raise ValueError(
+                f"collapse_duplicates: col_num_fields column {c!r} contains "
+                f"non-numeric value(s) and cannot be summed: {e}"
+            ) from e
 
     # Assign a global cluster id: within each base group, cluster rows by
     # N-wildcard sequence compatibility. This is done once, then a single
@@ -170,8 +184,14 @@ def collapse_duplicates(
     # happened to share a label were merged and the rest vanished.
     positions = np.arange(len(grp_frame))
     seq_vals = grp_frame[col_seq].astype(str).to_numpy()
+    # Group by the actual base_keys columns, not a "_".join()'d string key:
+    # stringifying collapsed the int 1 and the string "1" onto the same key,
+    # and a real "__NA__" value in the data onto the same key as an actual
+    # missing value (the sentinel used to mark it). dropna=False keeps NaN as
+    # its own group without a sentinel, matching R's NA-is-a-distinct-value
+    # semantics natively.
     for gkey, idx in grp_frame.groupby(
-        "__grpkey__", sort=False, dropna=False
+        base_keys, sort=False, dropna=False
     ).indices.items():
         idx = np.asarray(idx, dtype=int)
         labels = _wildcard_cluster([seq_vals[i] for i in idx])
@@ -191,14 +211,27 @@ def collapse_duplicates(
         vals = vals[vals != ""]
         return ",".join(pd.unique(vals)) if len(vals) else ""
 
+    def _best_quality(s: pd.Series) -> object:
+        # Each sequence column picks its OWN fewest-ambiguity value, which is
+        # not always the representative row's: a cluster member can carry the
+        # cleanest junction and an N-riddled sequence_alignment at once. The
+        # sort above only orders by col_seq, so relying on "first" for these
+        # silently propagated the worse alignment into mutation/germline.
+        vals = s.dropna()
+        if vals.empty:
+            return s.iloc[0] if len(s) else None
+        return min(vals, key=lambda v: _seq_quality_score(str(v)))
+
     agg_map = {}
     for c in data_cols:
         if c in num_set:
             agg_map[c] = "sum"
         elif c in text_set:
             agg_map[c] = _join_unique
+        elif c in seq_set and c != col_seq:
+            agg_map[c] = _best_quality
         else:
-            # base keys, seq columns (representative via sort), and all others
+            # base keys, col_seq (representative via sort), and all others
             agg_map[c] = "first"
 
     gb = grp_frame.groupby("__cluster__", sort=False)
@@ -236,10 +269,16 @@ def verify_collapse(
     Checks that within each clone, after removing preserved rows,
     the number of rows equals the number of unique (sequence, distinct-cols)
     combinations.
+
+    Raises:
+        ValueError: a ``col_distinct_vec`` column is not in ``original`` --
+            silently dropping it here would verify against a different
+            (looser) grouping than :func:`collapse_duplicates` actually used.
     """
-    base_keys = [col_clone]
-    if col_distinct_vec:
-        base_keys.extend([c for c in col_distinct_vec if c in original.columns])
+    missing = [c for c in (col_distinct_vec or []) if c not in original.columns]
+    if missing:
+        raise ValueError(f"verify_collapse: col_distinct_vec column(s) not in data: {missing}")
+    base_keys = [col_clone] + list(col_distinct_vec or [])
 
     # Filter out preserved rows from both
     if col_preserve and val_preserve_vec:

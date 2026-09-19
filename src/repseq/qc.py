@@ -428,7 +428,7 @@ def split_db(
 # Single-cell QC
 # ---------------------------------------------------------------------------
 
-def _select_chain_contigs(chain_df, umi_foldchange_cutoff, ntop):
+def _select_chain_contigs(chain_df, umi_foldchange_cutoff, ntop, has_umi=True, cell_id=None):
     """Indices to keep for one chain of one cell.
 
     Contigs are ranked productive-first, then by UMI descending, so a
@@ -439,11 +439,28 @@ def _select_chain_contigs(chain_df, umi_foldchange_cutoff, ntop):
     cutoff is None  -> legacy: keep the single top-ranked contig.
     cutoff is set   -> keep up to ``ntop`` contigs that clear the fold-change
                        test described below.
+
+    Raises:
+        ValueError: 2+ contigs are still tied after the productive-first sort
+            (i.e. picking one would depend on row order) and ``has_umi`` is
+            False, so there's no principled way to break the tie. A single
+            candidate never raises, UMI or not.
     """
     if len(chain_df) == 0:
         return []
     sort_cols = ["_productive", "_umi"] if "_productive" in chain_df.columns else ["_umi"]
     ordered = chain_df.sort_values(sort_cols, ascending=False)
+    if not has_umi and len(ordered) > 1:
+        top_key = tuple(ordered[sort_cols].iloc[0])
+        tied = (ordered[sort_cols] == top_key).all(axis=1).sum()
+        if tied > 1:
+            raise ValueError(
+                f"cell_level_qc: {tied} equally-ranked contigs for cell "
+                f"{cell_id!r} (productive status tied, no usable UMI/count "
+                f"column to break the tie) -- picking one would depend on "
+                f"input row order, not biology. Provide a UMI/count column, "
+                f"or resolve upstream (e.g. drop to a single contig per chain)."
+            )
     if umi_foldchange_cutoff is None:
         return [ordered.index[0]]
 
@@ -572,6 +589,7 @@ def cell_level_qc(
     ntop_light: int = 1,
     annotate_dual: bool = False,
     col_productive: Optional[str] = "productive",
+    skip_cell_qc: bool = False,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """Cell-level QC for single-cell BCR/TCR data.
 
@@ -581,9 +599,9 @@ def cell_level_qc(
       * ``1H``                    : heavy condition only; **all** light kept (R behaviour).
       * ``1H_min1L_or_min1H_1L``  : (exactly 1 heavy & >=1 light) OR (>=1 heavy & exactly
                                      1 light); the >1 chain trimmed to best.
-    An **unrecognized** ``logic_num_hl`` emits a warning and the H/L check is
-    skipped (all cells pass, no trimming) — matching the R reference, instead of
-    silently behaving like ``1H_min1L``.
+    An **unrecognized** ``logic_num_hl`` (e.g. a typo) raises ``ValueError``
+    naming the valid options -- it used to skip the H/L check entirely (all
+    cells pass, no trimming), which silently ran no cell-level QC at all.
 
     ``strict_heavy`` controls the "heavy condition" for ``1H_min1L`` / ``1H``:
       * ``False`` (default, permissive): heavy ``>= 1`` — a cell with extra heavy
@@ -626,16 +644,28 @@ def cell_level_qc(
     For TCR, a cell mixing the αβ system (TRB/TRA) with the γδ system (TRD/TRG)
     is invalid and the whole cell is failed.
 
+    Args:
+        skip_cell_qc: return every row unfiltered instead of raising when
+            ``col_cell``/``col_locus`` are missing. Off by default: a
+            column-name typo used to silently run no cell-level QC at all,
+            with the missing H/L pairing filter only showing up as odd
+            counts much later. Set this only when cell-level QC is
+            genuinely not applicable to the input.
+
     Returns: (pass_df, fail_df)
     """
     missing = [c for c in (col_cell, col_locus) if c not in df.columns]
     if missing:
-        # Pass everything through rather than failing the run, but say so loudly:
-        # a column-name typo here would otherwise skip cell-level QC entirely and
-        # the missing H/L pairing filter only shows up as odd counts much later.
+        if not skip_cell_qc:
+            raise ValueError(
+                f"cell_level_qc: column(s) {missing} not found in input "
+                f"(have: {list(df.columns[:12])}). Pass skip_cell_qc=True to "
+                f"return all rows unfiltered instead of raising."
+            )
         log.warning(
-            "cell_level_qc skipped: column(s) %s not found in input (have: %s). "
-            "No H/L pairing filter was applied — all %d rows pass unchanged.",
+            "cell_level_qc skipped (skip_cell_qc=True): column(s) %s not found "
+            "in input (have: %s). No H/L pairing filter was applied — all %d "
+            "rows pass unchanged.",
             ", ".join(missing), ", ".join(map(str, df.columns[:12])), len(df),
         )
         return df, pd.DataFrame(columns=df.columns)
@@ -685,17 +715,18 @@ def cell_level_qc(
             ", ".join(dict.fromkeys([col_umi, *UMI_COUNT_COLUMNS])),
         )
 
+    if logic_num_hl not in _RECOGNIZED_HL:
+        raise ValueError(
+            f"cell_level_qc: unrecognized logic_num_hl={logic_num_hl!r}; "
+            f"valid options are {sorted(_RECOGNIZED_HL)}. An unrecognized "
+            f"value used to skip the H/L count check entirely (every cell "
+            f"passing, none trimmed), which is indistinguishable from a "
+            f"typo silently disabling cell-level QC."
+        )
+
     pass_indices: list = []
     fail_indices: list = []
     dual_annot: dict = {}   # cell_id -> annotation dict (only if annotate_dual)
-
-    unrecognized = logic_num_hl not in _RECOGNIZED_HL
-    if unrecognized:
-        log.warning(
-            "Unrecognized logic_num_hl=%r; H/L count check skipped (all cells "
-            "pass, no trimming), matching the R reference. Valid options: %s",
-            logic_num_hl, ", ".join(sorted(_RECOGNIZED_HL)),
-        )
 
     for cell_id, cell_df in df.groupby(col_cell, sort=False):
         # TCR αβ/γδ mixing. A TRD contig alongside a TRA/TRB pair is NOT a
@@ -739,13 +770,6 @@ def cell_level_qc(
             fail_indices.extend(nonproductive_idx.tolist())
             cell_df = usable
 
-        # Unrecognized logic -> skip the H/L check, keep every contig (R: pass all).
-        if unrecognized:
-            pass_indices.extend(cell_df.index.tolist())
-            if annotate_dual:
-                dual_annot[cell_id] = _dual_annotation(heavy, light)
-            continue
-
         # Heavy condition: strict_heavy -> exactly 1 (R), else >=1 (permissive).
         heavy_ok = (n_h == 1) if strict_heavy else (n_h >= 1)
         if logic_num_hl == "1H_1L":
@@ -762,11 +786,34 @@ def cell_level_qc(
             continue
 
         # Keep dominant heavy; for "1H" keep ALL light (R), else trim light to best.
-        keep = list(_select_chain_contigs(heavy, umi_foldchange_cutoff, ntop_heavy))
-        if logic_num_hl == "1H":
-            keep += light.index.tolist()
-        else:
-            keep += _select_chain_contigs(light, umi_foldchange_cutoff, ntop_light)
+        #
+        # Per CELL, not per table. `umi_src is not None` only says the column
+        # exists somewhere; resolve_umi_counts() fills missing values with 0,
+        # so a cell whose own contigs all lack a UMI got _umi = 0 across the
+        # board and still counted as "has UMI" because other cells had real
+        # ones. The tie check below -- which exists precisely to stop an
+        # arbitrary, row-order-dependent pick -- then never fired for exactly
+        # the cells that cannot be ranked.
+        has_umi = umi_src is not None and bool(
+            pd.to_numeric(cell_df["_umi"], errors="coerce").fillna(0).gt(0).any()
+        )
+        # An unbreakable tie is a property of ONE cell, so it fails that cell
+        # rather than the run: aborting mid-loop would throw away every other
+        # sample's completed work, and the no-UMI warning above already tells
+        # the user this table cannot rank contigs. The cell goes to fail_df,
+        # where its rows stay visible and countable.
+        try:
+            keep = list(_select_chain_contigs(heavy, umi_foldchange_cutoff, ntop_heavy,
+                                              has_umi=has_umi, cell_id=cell_id))
+            if logic_num_hl == "1H":
+                keep += light.index.tolist()
+            else:
+                keep += _select_chain_contigs(light, umi_foldchange_cutoff, ntop_light,
+                                              has_umi=has_umi, cell_id=cell_id)
+        except ValueError as exc:
+            log.warning("cell_level_qc: %s -- failing this cell", exc)
+            fail_indices.extend(cell_df.index.tolist())
+            continue
         pass_indices.extend(keep)
         fail_indices.extend(cell_df.index.difference(keep).tolist())
 

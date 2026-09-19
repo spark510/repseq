@@ -75,11 +75,6 @@ def _primary_allele(v_call: str) -> str:
     return v_call.split(",")[0].strip()
 
 
-def _alignment_to_flat(seq: str) -> str:
-    """Remove IMGT gap characters ('.' and '-') keeping only nucleotides."""
-    return seq.replace(".", "").replace("-", "")
-
-
 def _count_v_mutations(seq_aln: str, germ_aln: str, v_end: int = V_REGION_END) -> int:
     """Count nucleotide mismatches in V region (IMGT-aligned, up to v_end)."""
     s = str(seq_aln).upper()[:v_end]
@@ -91,42 +86,17 @@ def _count_v_mutations(seq_aln: str, germ_aln: str, v_end: int = V_REGION_END) -
     )
 
 
-def _unmutated_mask(
-    df: pd.DataFrame,
-    refs: dict[str, str],
-    col_v: str,
-    col_seq: str,
-    col_germ: str,
-    unmutated_max: int,
-) -> pd.Series:
-    """Boolean mask of "unmutated" V sequences.
-
-    R tigger compares each sequence to the IMGT germline reference of its
-    assigned allele. We mirror that: prefer the per-row ``col_germ`` alignment
-    when present, otherwise fall back to ``refs[allele]``. If no germline source
-    is available at all, the sequence is treated as unmutated (cannot detect
-    mutations), so genotype inference degrades gracefully instead of crashing.
-    """
-    has_germ = col_germ in df.columns
-
-    def _n_mut(r) -> int:
-        germ = str(r[col_germ]) if has_germ else ""
-        if not germ or germ.lower() in ("nan", "none", ""):
-            allele = _primary_allele(str(r[col_v]))
-            germ = refs.get(allele, "")
-        if not germ:
-            return 0
-        return _count_v_mutations(str(r[col_seq]), germ, V_REGION_END)
-
-    return df.apply(_n_mut, axis=1) <= unmutated_max
-
-
 def _load_imgt_references(path_imgt: str | Path) -> dict[str, str]:
     """Load IMGT V-gene FASTA into {allele_name: aligned_sequence} dict.
 
     Accepts either a single FASTA file or a directory of FASTA files (the IMGT
     germline reference is conventionally a directory of per-gene FASTAs, as used
     by the R tigger pipeline). Directories are scanned for *.fasta/*.fa/*.fna.
+
+    Raises:
+        ValueError: the same allele name maps to two different sequences
+            across the input file(s). Keeping "whichever was read last" is a
+            reference-integrity error, not a warning-worthy one.
     """
     from Bio import SeqIO  # type: ignore
 
@@ -140,11 +110,23 @@ def _load_imgt_references(path_imgt: str | Path) -> dict[str, str]:
         fasta_files = [p]
 
     refs: dict[str, str] = {}
+    conflicts: set[str] = set()
     for fpath in fasta_files:
         for rec in SeqIO.parse(str(fpath), "fasta"):
             # IMGT header: >IGHV1-2*01 Homo sapiens ...  or  >...|IGHV1-2*01|...
             allele = rec.id.split("|")[1] if "|" in rec.id else rec.id.split()[0]
-            refs[allele] = str(rec.seq).upper()
+            seq = str(rec.seq).upper()
+            if allele in refs and refs[allele] != seq:
+                conflicts.add(allele)
+            refs[allele] = seq
+    if conflicts:
+        names = sorted(conflicts)
+        raise ValueError(
+            f"_load_imgt_references: {len(names)} allele name(s) map to "
+            f"different sequences within {path_imgt}: {names[:5]}"
+            f"{' (+more)' if len(names) > 5 else ''}. The same allele name "
+            f"must mean the same sequence everywhere it appears."
+        )
     return refs
 
 

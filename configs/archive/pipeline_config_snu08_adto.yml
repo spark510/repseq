@@ -1,0 +1,56 @@
+# SNU08 adenoid/tonsil bulk BCR — AbSeq (5'RACE + 17-nt UMI + template switch)
+#
+# Protocol confirmed from the FASTQ itself, not from the kit label:
+#   R2  17-nt UMI, then one of the AbSeq TS-shift oligos (95.9% of reads;
+#       GATCTACGGG/TCTACGGG/CGATACGGG/ATACGGG evenly split = the staggered set
+#       in protocols/AbSeq/AbSeq_R2_TS.fasta), then 5'UTR-leader-V.
+#   R1  AbSeq C-region primer pool, matching including IUPAC degeneracies
+#       (IGLC AGGGYGGG- explains both observed AGGGCGGG- and AGGGTGGG-;
+#       IGHG -AAGACSGATG explains the observed -AAGACCGATG).
+#       IGKC 59.1% / IGLC 21.4% / IGHG 5.4% / IGHA 0.6% / IGHM 0.2%.
+# So mp_uidlen stays at the AbSeq default of 17, which is what was measured
+# (90.3% of reads put the TS oligo exactly 17 nt in).
+
+run_id: "snu08_adto"
+run_type: "bulk"
+dataset_root: "/home/scpark/repseq/output"
+
+conda_env: "repseq"
+
+samplesheet: "/home/scpark/repseq/data/adto_bulk_bcr/samplesheet_SNU08_adto_bulk.csv"
+input_type: "fastq"
+
+igblast_dirname: "igblast_db"
+imgt_release: "IMGT_vquest_release202518-3"
+species: "Homo_sapiens"
+locus: "IG"
+organism: "human"
+seqtype: "Ig"
+imgt_v: "imgt_human_ig_v"
+imgt_d: "imgt_human_ig_d"
+imgt_j: "imgt_human_ig_j"
+
+run_igblast: true
+annotate_c: false          # bulk: isotype comes from path_ic, not Cell Ranger
+clone_threshold: "0.15"
+heavy_segment_limits: "19,312"
+nproc: 8
+
+# Bulk AIRR-seq: collapse_duplicates IS appropriate here (unlike 10x), since
+# byte-identical sequence_alignment within a clone really is PCR/sequencing
+# redundancy rather than distinct cells.
+run_collapse: true
+
+# TIgGER genotyping is meaningful on bulk depth, unlike 10x.
+run_tigger: true
+
+preprocess:
+  protocol: "abseq"
+  primer_r1: "/home/scpark/repseq/protocols/AbSeq/AbSeq_R1_Human_IG_Primers.fasta"
+  primer_r2: "/home/scpark/repseq/protocols/AbSeq/AbSeq_R2_TS.fasta"
+  path_ic:   "/home/scpark/repseq/protocols/AbSeq/AbSeq_Human_IG_InternalCRegion.fasta"
+  ref_v:     "/home/scpark/repseq/output/ref_germline/imgt_select/IMGT_vquest_release202518-3/Homo_sapiens/IG/concat_no_dup_V.fasta"
+  mp_uidlen: 17
+  run_phix_removal: "false"
+  phix_exists: "false"
+  coord: "illumina"

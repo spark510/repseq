@@ -304,33 +304,43 @@ def pack_clones(
     )
 
 
-def _colors_for_clone(
+def _names_for_clone(
     count_dict, size: int, color_map: Mapping[str, str]
-) -> list[str]:
-    """Colour for each of a clone's ``size`` cells, in ``color_map`` key order.
+) -> list[Optional[str]]:
+    """Category name for each of a clone's ``size`` cells, in ``color_map`` key order.
 
     Categories are laid down in the order the caller listed them, so the same
     category occupies the same part of every clone and patches stay comparable.
-    A clone whose category counts fall short of its size is padded with grey —
-    those are its sequences that matched no category.
+    ``None`` marks a cell whose sequence matched no category (padded) — those
+    render in ``UNKNOWN_COLOR``.
     """
-    colors: list[str] = []
+    names: list[Optional[str]] = []
     if isinstance(count_dict, Mapping):
         for name in color_map:
             n = int(count_dict.get(name, 0) or 0)
             if n > 0:
-                colors.extend([color_map[name]] * n)
-    if len(colors) > size:
+                names.extend([name] * n)
+    if len(names) > size:
         # More categorised sequences than cells means the counts disagree with
         # clone_size (double-counted multi-label sequences, usually).
         log.warning(
             "clone of size %d has %d categorised sequences; truncating. Check "
             "for categories that can apply to the same sequence twice.",
-            size, len(colors),
+            size, len(names),
         )
-        return colors[:size]
-    colors.extend([UNKNOWN_COLOR] * (size - len(colors)))
-    return colors
+        return names[:size]
+    names.extend([None] * (size - len(names)))
+    return names
+
+
+def _colors_for_clone(
+    count_dict, size: int, color_map: Mapping[str, str]
+) -> list[str]:
+    """Fill colour for each of a clone's ``size`` cells. See ``_names_for_clone``."""
+    return [
+        color_map[n] if n is not None else UNKNOWN_COLOR
+        for n in _names_for_clone(count_dict, size, color_map)
+    ]
 
 
 def plot_honeycomb(
@@ -345,9 +355,16 @@ def plot_honeycomb(
     cell_scale: float = 0.72,
     edge_color: str = "white",
     edge_width: Optional[float] = None,
+    hollow_categories: Optional[Sequence[str]] = None,
+    hollow_edge_width: float = 0.6,
+    highlight_categories: Optional[Sequence[str]] = None,
+    highlight_scale: float = 1.8,
+    highlight_edge_color: str = "black",
+    highlight_edge_width: float = 1.0,
     figsize: Optional[tuple[float, float]] = None,
     bg_color: str = "white",
     title: Optional[str] = None,
+    show_title: bool = True,
     legend: bool = True,
     save_path: Optional[str] = None,
     dpi: int = 300,
@@ -363,6 +380,17 @@ def plot_honeycomb(
     ``col_label`` names a column whose non-empty values are written across the
     clone (leave ``None`` for no labels).
 
+    ``hollow_categories`` names ``color_map`` keys that should draw as an
+    outline in that category's colour rather than a solid fill — e.g. pair
+    "Ad_GC"/"To_GC" on the same hue and mark only "To_GC" hollow, so colour
+    still reads as cell type and fill/outline reads as tissue.
+
+    ``highlight_categories`` names ``color_map`` keys that are rare against a
+    large background (a handful of mAb sequences among tens of thousands of
+    repertoire cells, say): those cells draw ``highlight_scale``x larger with
+    a bold outline, in their own collection drawn on top, so they read at a
+    glance instead of vanishing at normal cell size.
+
     Returns ``(fig, ax)``.
     """
     import matplotlib.patches as mpatches
@@ -373,13 +401,15 @@ def plot_honeycomb(
     if layout_df.empty:
         raise ValueError("layout_df is empty; nothing to draw")
 
-    xs, ys, colors = [], [], []
+    hollow = set(hollow_categories or ())
+
+    xs, ys, names = [], [], []
     theta = np.radians(clone_rotation)
     cos_t, sin_t = np.cos(theta), np.sin(theta)
 
     for row in layout_df[["gx", "gy", col_size, col_dict]].itertuples(index=False):
         gx, gy, size, cdict = row[0], row[1], int(row[2]), row[3]
-        colors.extend(_colors_for_clone(cdict, size, color_map))
+        names.extend(_names_for_clone(cdict, size, color_map))
 
         offsets = get_internal_hex_offsets(size, hex_rotation=60)
         rx = offsets[:, 0] * cos_t - offsets[:, 1] * sin_t
@@ -391,10 +421,16 @@ def plot_honeycomb(
     final_y = np.concatenate(ys)
     n_seqs = len(final_x)
 
+    highlight = set(highlight_categories or ())
+    is_hl = np.array([n in highlight for n in names])
     hex_r = cell_scale * 0.55
+    radius_per_cell = np.where(is_hl, hex_r * highlight_scale, hex_r)
     angles = np.radians(np.arange(0, 360, 60))
-    hex_verts = np.column_stack([np.cos(angles), np.sin(angles)]) * hex_r
-    verts = hex_verts[np.newaxis, :, :] + np.column_stack([final_x, final_y])[:, None, :]
+    unit_hex = np.column_stack([np.cos(angles), np.sin(angles)])
+    verts = (
+        unit_hex[np.newaxis, :, :] * radius_per_cell[:, np.newaxis, np.newaxis]
+        + np.column_stack([final_x, final_y])[:, None, :]
+    )
 
     if ax is None:
         if figsize is None:
@@ -408,16 +444,65 @@ def plot_honeycomb(
     # the default thins them out; edge_width overrides that for figures printed
     # large, where a visible cell border is what separates neighbouring clones.
     lw = edge_width if edge_width is not None else (0.1 if n_seqs < 50_000 else 0.0)
+
+    facecolors = [
+        "none" if n in hollow else (color_map[n] if n is not None else UNKNOWN_COLOR)
+        for n in names
+    ]
+    edgecolors = [
+        highlight_edge_color if n in highlight
+        else (color_map[n] if n in hollow else edge_color)
+        for n in names
+    ]
+    linewidths = [
+        highlight_edge_width if n in highlight
+        else (hollow_edge_width if n in hollow else lw)
+        for n in names
+    ]
+
+    # Highlighted cells (rare categories against a large background) go in
+    # their own collection, added after the main one, so they draw on top
+    # instead of getting buried under a neighbouring clone's cells.
+    normal_idx = ~is_hl
     ax.add_collection(
-        PolyCollection(verts, facecolors=colors, edgecolors=edge_color,
-                       linewidths=lw, closed=True)
+        PolyCollection(
+            verts[normal_idx],
+            facecolors=[c for c, keep in zip(facecolors, normal_idx) if keep],
+            edgecolors=[c for c, keep in zip(edgecolors, normal_idx) if keep],
+            linewidths=[w for w, keep in zip(linewidths, normal_idx) if keep],
+            closed=True,
+        )
     )
+    if is_hl.any():
+        ax.add_collection(
+            PolyCollection(
+                verts[is_hl],
+                facecolors=[c for c, keep in zip(facecolors, is_hl) if keep],
+                edgecolors=[c for c, keep in zip(edgecolors, is_hl) if keep],
+                linewidths=[w for w, keep in zip(linewidths, is_hl) if keep],
+                closed=True, zorder=5,
+            )
+        )
     ax.set_facecolor(bg_color)
 
     if legend:
+        handles = []
+        for k, c in color_map.items():
+            if k in hollow:
+                handles.append(mpatches.Patch(facecolor="none", edgecolor=c,
+                                               linewidth=1.4, label=k))
+            elif k in highlight:
+                handles.append(mpatches.Patch(
+                    facecolor=c,
+                    edgecolor=highlight_edge_color if highlight_edge_width > 0 else "none",
+                    linewidth=1.8, label=k,
+                ))
+            else:
+                handles.append(mpatches.Patch(facecolor=c, edgecolor="none", label=k))
         ax.legend(
-            handles=[mpatches.Patch(color=c, label=k) for k, c in color_map.items()],
-            title="Category", loc="upper left", bbox_to_anchor=(1.01, 1.0),
+            handles=handles,
+            title="Category",
+            loc="upper left", bbox_to_anchor=(1.01, 1.0),
             fontsize=9, frameon=False,
         )
 
@@ -437,10 +522,11 @@ def plot_honeycomb(
     ax.autoscale_view()
     ax.set_aspect("equal")
     ax.axis("off")
-    ax.set_title(
-        f"{title + ', ' if title else ''}{len(layout_df):,} clones, {n_seqs:,} sequences",
-        fontsize=14,
-    )
+    if show_title:
+        ax.set_title(
+            f"{title + ', ' if title else ''}{len(layout_df):,} clones, {n_seqs:,} sequences",
+            fontsize=14,
+        )
     fig.tight_layout()
 
     if save_path:

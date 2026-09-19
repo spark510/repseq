@@ -153,9 +153,15 @@ def test_orphan_heavy_handling():
     assert loose.loc["c1", "dp_kept"]
 
 
-def test_missing_column_returns_input_unchanged():
+def test_missing_column_raises_by_default():
     df = pd.DataFrame([{"barcode": "c1", "locus": "IGH", "umi_count": 5}])
-    pass_df, fail_df, stats = dominant_pair_qc(df)
+    with pytest.raises(ValueError, match="cell_id"):
+        dominant_pair_qc(df)
+
+
+def test_missing_column_returns_input_unchanged_when_skipped():
+    df = pd.DataFrame([{"barcode": "c1", "locus": "IGH", "umi_count": 5}])
+    pass_df, fail_df, stats = dominant_pair_qc(df, skip_cell_qc=True)
 
     assert len(pass_df) == 1
     assert fail_df.empty
@@ -363,6 +369,42 @@ def test_fingerprint_roundtrip_and_missing_file(tmp_path):
     write_fingerprint(fp, params)
     assert read_fingerprint(fp)["hash"] == fingerprint_hash(params)
 
+
+def test_fingerprint_detects_same_size_different_content(tmp_path):
+    """Regression: path + byte size only, so a same-size file swap at the
+    same path (e.g. an upstream step re-run with different sequences) went
+    undetected -- the cache reused a stale result for genuinely new data.
+    """
+    from repseq.cli.annotate import annotate_fingerprint, fingerprint_hash
+
+    src = tmp_path / "in.fasta"
+    src.write_text(">seq1\nACGTACGTAC\n")
+    before = fingerprint_hash(annotate_fingerprint(_annotate_args(), src))
+
+    src.write_text(">seq2\nTTTTTTTTTT\n")  # same byte length, different content
+    assert src.stat().st_size == len(">seq1\nACGTACGTAC\n")
+    after = fingerprint_hash(annotate_fingerprint(_annotate_args(), src))
+
+    assert before != after
+
+
+def test_fingerprint_includes_code_version(tmp_path):
+    """Regression: the fingerprint had no signal for "the code itself
+    changed" -- only CLI args and the input file -- so a bug fix with no
+    matching arg change left old cached output looking perfectly valid.
+    """
+    from repseq.cli.annotate import annotate_fingerprint
+
+    src = tmp_path / "in.fasta"
+    src.write_text(">a\nACGT\n")
+    params = annotate_fingerprint(_annotate_args(), src)
+    assert params.get("_code_version")
+
+
+def test_fingerprint_corrupt_file_forces_rerun(tmp_path):
+    from repseq.cli.annotate import read_fingerprint
+
+    fp = tmp_path / "sample_annotate-params.json"
     fp.write_text("not json")
     assert read_fingerprint(fp) is None          # corrupt -> re-run, not crash
 

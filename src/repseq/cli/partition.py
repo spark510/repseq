@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import logging
 import argparse
 from pathlib import Path
 
@@ -10,6 +11,8 @@ import pandas as pd
 
 from repseq.partition import partition_by_vjl
 from repseq.utils import parse_bool
+
+log = logging.getLogger(__name__)
 
 
 def _load_table(path: str | Path) -> pd.DataFrame:
@@ -39,6 +42,8 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    logging.basicConfig(format="%(asctime)s %(levelname)-7s %(message)s",
+                        datefmt="%H:%M:%S", level=logging.INFO)
     args = parse_args()
     path_work = Path(args.pathWork)
     path_work.mkdir(parents=True, exist_ok=True)
@@ -51,15 +56,31 @@ def main() -> None:
         col_cell=args.colCell, col_locus=args.colLocus, heavy_light=heavy_light,
     )
 
+    def _load_hl(row, heavy_light):
+        db = _load_table(str(row["path_db_heavy"]))
+        if heavy_light:
+            # heavy_light was requested, so a missing light table changes what
+            # the run means: per-cell VJL signatures silently degenerate to
+            # heavy-only while the output still carries the _groupByHL name.
+            # Say so loudly rather than letting a renamed/absent file pass for
+            # a real HL partition.
+            lpath = str(row["path_db_light"]) if "path_db_light" in row.index else ""
+            if lpath and Path(lpath).exists():
+                db_l = _load_table(lpath)
+                db = pd.concat([db, db_l], ignore_index=True)
+            else:
+                log.warning(
+                    "heavyLight=TRUE for subject %s but no light table (%s); "
+                    "partitioning HEAVY ONLY -- per-cell signatures will miss "
+                    "their light chains.",
+                    row.get("subj", "?"), lpath or "path_db_light column absent",
+                )
+        return db
+
     if parse_bool(args.calcWithin):
         for _, row in subj_info.iterrows():
             subj = str(row["subj"])
-            if heavy_light:
-                db_h = _load_table(str(row["path_db_heavy"]))
-                db_l = _load_table(str(row["path_db_light"]))
-                db = pd.concat([db_h, db_l], ignore_index=True)
-            else:
-                db = _load_table(str(row["path_db_heavy"]))
+            db = _load_hl(row, heavy_light)
             out = partition_by_vjl(db, **part_kw)
             out.to_csv(path_work / f"dtn{out_suffix}_{subj}.tsv", sep="\t", index=False)
 
@@ -67,12 +88,7 @@ def main() -> None:
         all_rows = []
         for _, row in subj_info.iterrows():
             subj = str(row["subj"])
-            if heavy_light:
-                db_h = _load_table(str(row["path_db_heavy"]))
-                db_l = _load_table(str(row["path_db_light"]))
-                db = pd.concat([db_h, db_l], ignore_index=True)
-            else:
-                db = _load_table(str(row["path_db_heavy"]))
+            db = _load_hl(row, heavy_light)
             db = db.copy()
             db[args.colSubj] = subj
             all_rows.append(db)

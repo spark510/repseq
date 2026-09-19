@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import logging
-from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 from repseq.utils import parse_bool
@@ -57,7 +56,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--heavyLight", dest="heavy_light", default="FALSE", help="Boolean (TRUE/FALSE).")
     parser.add_argument("--runMode", dest="run_mode", default=None, help="One of H, L, HL. Overrides --heavyLight.")
     parser.add_argument("--colObsv", dest="col_obsv", default="sequence_alignment")
-    parser.add_argument("--colGerm", dest="col_germ", default="")
+    parser.add_argument("--colGerm", dest="col_germ", default="germline_alignment")
     parser.add_argument(
         "--useFull",
         dest="use_full",
@@ -69,20 +68,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _compute_row_mutations(germ_seq: str, obsv_seq: str,
-                           lo: int | None, hi: int | None,
-                           calc_fn) -> dict:
-    """Compute mutation metrics for a single row/segment."""
-    if lo is not None and hi is not None:
-        germ_seq = germ_seq[max(0, lo - 1):hi]
-        obsv_seq = obsv_seq[max(0, lo - 1):hi]
-    return calc_fn(germ_seq, obsv_seq)
-
-
 def run_python_engine(args: argparse.Namespace) -> None:
     import pandas as pd
 
-    from repseq.mutation import calc_mutation_metrics
+    from repseq.mutation import add_mutation_columns
 
     subj_info = pd.read_csv(args.path_csv)
     path_work = Path(args.path_work)
@@ -126,46 +115,20 @@ def run_python_engine(args: argparse.Namespace) -> None:
             log.info(" - loading %s", p)
             db = pd.read_csv(p, sep="\t")
 
-            missing = [c for c in (args.col_obsv, args.col_germ) if c and c not in db.columns]
-            if missing:
-                raise ValueError(
-                    f"{subj}/{mode}: required column(s) {missing} not found in {p}. "
-                    f"Available: {list(db.columns)}"
+            log.info(" - segments: %s",
+                     ", ".join("full" if lo is None else f"{lo}_{hi}" for lo, hi in limits))
+            # Column validation lives in add_mutation_columns; re-raise with the
+            # subject/file context the CLI knows and the core function does not.
+            try:
+                db = add_mutation_columns(
+                    db,
+                    col_obsv=args.col_obsv,
+                    col_germ=args.col_germ,
+                    limits=limits,
+                    nproc=args.nproc,
                 )
-
-            for lo, hi in limits:
-                suffix = "_full" if lo is None else f"_{lo}_{hi}"
-                log.info(" - suffix: %s", suffix)
-
-                obsv_values = db[args.col_obsv].astype(str).tolist()
-                germ_values = db[args.col_germ].astype(str).tolist()
-
-                if args.nproc > 1 and len(db) > 1:
-                    # Parallel processing
-                    metrics = [None] * len(obsv_values)
-                    with ProcessPoolExecutor(max_workers=args.nproc) as executor:
-                        future_to_idx = {}
-                        for i, (ob, ge) in enumerate(zip(obsv_values, germ_values)):
-                            fut = executor.submit(
-                                _compute_row_mutations, ge, ob, lo, hi,
-                                calc_mutation_metrics
-                            )
-                            future_to_idx[fut] = i
-                        for fut in as_completed(future_to_idx):
-                            idx = future_to_idx[fut]
-                            metrics[idx] = fut.result()
-                else:
-                    # Sequential processing
-                    metrics = []
-                    for ob, ge in zip(obsv_values, germ_values):
-                        if lo is not None and hi is not None:
-                            ob = ob[max(0, lo - 1):hi]
-                            ge = ge[max(0, lo - 1):hi]
-                        metrics.append(calc_mutation_metrics(ge, ob))
-
-                mdf = pd.DataFrame(metrics)
-                mdf.columns = [f"{c}{suffix}" for c in mdf.columns]
-                db = pd.concat([db.reset_index(drop=True), mdf.reset_index(drop=True)], axis=1)
+            except ValueError as exc:
+                raise ValueError(f"{subj}/{mode} ({p}): {exc}") from exc
 
             # Remove specified columns
             if col_rmv:
@@ -179,6 +142,8 @@ def run_python_engine(args: argparse.Namespace) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
+    logging.basicConfig(format="%(asctime)s %(levelname)-7s %(message)s",
+                        datefmt="%H:%M:%S", level=logging.INFO)
     args = parse_args(argv)
     run_python_engine(args)
 

@@ -1,0 +1,8 @@
+sample_id,filename_R1,filename_R2,filename,subject_id,species,tissue,celltype,cell_subset,pcr_target_locus,single_cell,sex,age,biomaterial_provider,collection_time_point_relative,seq_type
+SNU14-Ad_GC,/home/scpark/repseq/data/HN00238733/SNU14-Ad_GC_1.fastq.gz,/home/scpark/repseq/data/HN00238733/SNU14-Ad_GC_2.fastq.gz,,SNU14,Homo_sapiens,adenoid,GC,germinal center B cell,IG,FALSE,,,SNUH,,
+SNU14-Ad_MBC,/home/scpark/repseq/data/merged_hn/SNU14/SNU14-Ad-MBC_1.fastq.gz,/home/scpark/repseq/data/merged_hn/SNU14/SNU14-Ad-MBC_2.fastq.gz,,SNU14,Homo_sapiens,adenoid,MBC,memory B cell,IG,FALSE,,,SNUH,,
+SNU14-Ad_PC,/home/scpark/repseq/data/HN00238733/SNU14-Ad_PC_1.fastq.gz,/home/scpark/repseq/data/HN00238733/SNU14-Ad_PC_2.fastq.gz,,SNU14,Homo_sapiens,adenoid,PC,plasma cell,IG,FALSE,,,SNUH,,
+SNU14-To_GC,/home/scpark/repseq/data/HN00238733/SNU14-To_GC_1.fastq.gz,/home/scpark/repseq/data/HN00238733/SNU14-To_GC_2.fastq.gz,,SNU14,Homo_sapiens,tonsil,GC,germinal center B cell,IG,FALSE,,,SNUH,,
+SNU14-To_MBC,/home/scpark/repseq/data/merged_hn/SNU14/SNU14-To-MBC_1.fastq.gz,/home/scpark/repseq/data/merged_hn/SNU14/SNU14-To-MBC_2.fastq.gz,,SNU14,Homo_sapiens,tonsil,MBC,memory B cell,IG,FALSE,,,SNUH,,
+SNU14-To_PC,/home/scpark/repseq/data/HN00238733/SNU14-To_PC_1.fastq.gz,/home/scpark/repseq/data/HN00238733/SNU14-To_PC_2.fastq.gz,,SNU14,Homo_sapiens,tonsil,PC,plasma cell,IG,FALSE,,,SNUH,,
+SNU14_mAb_HC,,,/home/scpark/repseq/data/adto_bulk_bcr/SNU14_mAb_HC_own_v2.fasta,SNU14,Homo_sapiens,adenoid,PC,monoclonal antibody,IG,FALSE,,,SNUH,,mAb

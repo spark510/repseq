@@ -1,0 +1,6 @@
+# SNU11 -- mAb panel v2 (data/HC_total_2.xlsx).
+# Everything else comes from the shared basis.
+extends: pipeline_config_adto_base.yml
+
+run_id: snu11_adto_mab_ownmab
+samplesheet: /home/scpark/repseq/data/adto_bulk_bcr/samplesheet_SNU11_adto_bulk_mab_ownmab_v2.csv

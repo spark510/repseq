@@ -16,7 +16,7 @@ import json
 from pathlib import Path
 
 from repseq.tigger import MIN_SEQS_FOR_NOVEL, NOVEL_GERMLINE_MIN
-from repseq.utils import parse_bool
+from repseq.utils import parse_bool, write_or_remove_output
 
 log = logging.getLogger("repseq")
 
@@ -158,9 +158,10 @@ def run_python_engine(args: argparse.Namespace) -> None:
             # Bayesian evidence per gene: k_diff says how far the winning
             # zygosity model beat the runner-up, which a frequency rule cannot
             # express. Written out so a marginal call can be found later.
-            if not genotype_table.empty:
-                out_tab = path_work / f"genotype_evidence_{mode}_{subj}.csv"
-                genotype_table.to_csv(out_tab, index=False)
+            # write_or_remove_output: an empty table on a rerun must not leave
+            # an earlier run's evidence file at this same path.
+            out_tab = path_work / f"genotype_evidence_{mode}_{subj}.csv"
+            if write_or_remove_output(genotype_table, out_tab):
                 marginal = int((genotype_table["k_diff"] < 1.0).sum())
                 log.info(" - genotype evidence -> %s (%d genes with k_diff<1)",
                          out_tab.name, marginal)

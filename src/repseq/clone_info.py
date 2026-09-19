@@ -44,60 +44,52 @@ def summarize_clone(
         mask = work[col].isna() | (work[col].astype(str).str.strip() == "")
         if mask.any():
             work.loc[mask, col] = f"{col}_na"
+        work[col] = work[col].astype(str)
 
-    # Collect unique values per column
-    val_uniq: dict[str, list[str]] = {}
+    # Build an explicit mapping from each column's ORIGINAL value to the display
+    # (output column) name. We keep original<->display 1:1 so counts can never be
+    # mis-attributed (the previous index-re-sort approach broke when NA padding or
+    # underscores in values shifted positions).
+    #   - TRUE/FALSE values are prefixed with the column name to disambiguate.
+    #   - Any display name colliding across columns is prefixed with its column.
+    orig_to_disp: dict[str, dict[str, str]] = {}
     for col in col_vec:
-        val_uniq[col] = sorted(work[col].astype(str).unique())
-        # Prefix TRUE/FALSE with column name to avoid ambiguity
-        val_uniq[col] = [
-            f"{col}_{v}" if v.upper() in ("TRUE", "FALSE") else v
-            for v in val_uniq[col]
-        ]
+        mapping: dict[str, str] = {}
+        for v in sorted(work[col].unique()):
+            disp = f"{col}_{v}" if v.upper() in ("TRUE", "FALSE") else v
+            mapping[v] = disp
+        orig_to_disp[col] = mapping
 
-    # De-duplicate values across columns using col prefix
-    all_vals = []
+    # Cross-column de-duplication of display names.
+    disp_owners: dict[str, list[str]] = {}
     for col in col_vec:
-        all_vals.extend(val_uniq[col])
+        for disp in orig_to_disp[col].values():
+            disp_owners.setdefault(disp, []).append(col)
+    for col in col_vec:
+        for orig, disp in list(orig_to_disp[col].items()):
+            if len(disp_owners.get(disp, [])) > 1 and not disp.startswith(f"{col}_"):
+                orig_to_disp[col][orig] = f"{col}_{disp}"
 
-    if len(set(all_vals)) != len(all_vals):
-        # Find duplicates and prefix with column name
-        seen: dict[str, list[str]] = {}
-        for col in col_vec:
-            for v in val_uniq[col]:
-                seen.setdefault(v, []).append(col)
+    # Count per clone x original value using crosstab, then rename to display.
+    clone_size = work.groupby(col_clone).size()
+    per_col_tables = []
+    for col in col_vec:
+        ct = pd.crosstab(work[col_clone], work[col])
+        ct = ct.rename(columns=orig_to_disp[col])
+        # Integrity: each column's category counts must sum to clone_size.
+        row_sums = ct.sum(axis=1)
+        if not row_sums.reindex(clone_size.index).fillna(0).astype(int).equals(
+            clone_size.astype(int)
+        ):
+            raise ValueError(
+                f"clone_info integrity check failed for column '{col}': "
+                f"category counts do not sum to clone_size."
+            )
+        per_col_tables.append(ct)
 
-        for col in col_vec:
-            val_uniq[col] = [
-                f"{col}_{v}" if len(seen.get(v, [])) > 1 else v
-                for v in val_uniq[col]
-            ]
-
-    # Build clone_info
-    clones = work[col_clone].unique()
-    rows = []
-
-    for cl in clones:
-        clone_df = work[work[col_clone] == cl]
-        row = {col_clone: cl, "clone_size": len(clone_df)}
-
-        for col in col_vec:
-            original_vals = sorted(clone_df[col].astype(str).unique())
-            for i, mapped_name in enumerate(val_uniq[col]):
-                # Get the original value (before any renaming)
-                orig_val = sorted(work[col].astype(str).unique())[i] if i < len(sorted(work[col].astype(str).unique())) else mapped_name
-                # Handle prefixed TRUE/FALSE
-                if mapped_name.startswith(f"{col}_") and mapped_name[len(col)+1:].upper() in ("TRUE", "FALSE"):
-                    check_val = mapped_name[len(col)+1:]
-                elif "_" in mapped_name and mapped_name.split("_", 1)[0] in col_vec:
-                    check_val = mapped_name.split("_", 1)[1]
-                else:
-                    check_val = mapped_name
-                row[mapped_name] = int((clone_df[col].astype(str) == check_val).sum())
-
-        rows.append(row)
-
-    result = pd.DataFrame(rows)
+    result = pd.concat(per_col_tables, axis=1)
+    result.insert(0, "clone_size", clone_size.reindex(result.index).astype(int))
+    result = result.reset_index()
 
     # Order by clone size
     if order_by_size == "increasing":

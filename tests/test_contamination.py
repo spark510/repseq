@@ -171,3 +171,91 @@ def test_missing_read_count_keeps_both_copies():
     out, dropped = drop_contaminant_minor_copies({"s1": a, "s2": b})
     assert dropped.empty
     assert len(out["s1"]) == 1 and len(out["s2"]) == 1
+
+
+# --------------------------------------------------------------- sample choice
+# Which samples the bridge feeds to the test above, not the test itself.
+
+
+def _bridge_paths(tmp_path, sheet_rows, layout, input_type="fastq"):
+    """Run _bridge_contamination's sample selection and report what it kept."""
+    from repseq.cli.pipeline import BCRWorkflow, WorkflowConfig
+
+    for annotate_dir, samples in layout.items():
+        for s in samples:
+            d = tmp_path / "run" / "data" / annotate_dir / s
+            d.mkdir(parents=True)
+            (d / f"{s}_qc-pass.tsv").write_text(
+                "sequence_id\tsequence_alignment\tconsensus_count\n"
+            )
+
+    cfg = WorkflowConfig(run_id="run", run_type="bulk",
+                         dataset_root=tmp_path, input_type=input_type)
+    pipe = BCRWorkflow.__new__(BCRWorkflow)
+    pipe.config = cfg
+    pipe._samplesheet_rows = sheet_rows
+
+    seen = {}
+    real = check_cross_sample_contamination
+
+    def spy(dfs):
+        seen["names"] = sorted(dfs)
+        return real(dfs)
+
+    import repseq.qc as qc
+    qc.check_cross_sample_contamination = spy
+    try:
+        pipe._bridge_contamination()
+    finally:
+        qc.check_cross_sample_contamination = real
+    return seen.get("names", [])
+
+
+def test_mab_panel_is_not_contamination_checked(tmp_path):
+    """A cloned mAb panel has no UMI, so it cannot be tested for index hopping.
+
+    Its sequence_id is a plate well ID ("SNU08_1A03"), not a barcode. Feeding
+    it in leaves a panel antibody one ID collision away from being deleted as a
+    "trace copy" of the repertoire sequence it legitimately clusters with.
+    """
+    rows = [
+        {"sample_id": "Ad_GC", "seq_type": ""},
+        {"sample_id": "To_GC", "seq_type": ""},
+        {"sample_id": "mAb_HC", "seq_type": "mAb"},
+    ]
+    kept = _bridge_paths(tmp_path, rows, {
+        "annotate_fastq": ["Ad_GC", "To_GC"],
+        "annotate_fasta": ["mAb_HC"],
+    })
+    assert kept == ["Ad_GC", "To_GC"]
+
+
+def test_mab_panel_detected_from_cell_subset_alone(tmp_path):
+    """Sheets written before the seq_type column still mark their panel."""
+    rows = [
+        {"sample_id": "Ad_GC", "cell_subset": "germinal center B cell"},
+        {"sample_id": "To_GC", "cell_subset": "germinal center B cell"},
+        {"sample_id": "mAb_HC", "cell_subset": "monoclonal antibody (reused)"},
+    ]
+    kept = _bridge_paths(tmp_path, rows, {
+        "annotate_fastq": ["Ad_GC", "To_GC"],
+        "annotate_fasta": ["mAb_HC"],
+    })
+    assert kept == ["Ad_GC", "To_GC"]
+
+
+def test_assembled_bulk_fasta_is_still_checked(tmp_path):
+    """Excluding the panel must not exclude every FASTA input along with it."""
+    rows = [{"sample_id": "Ad_GC"}, {"sample_id": "To_GC"}]
+    kept = _bridge_paths(tmp_path, rows, {"annotate_fasta": ["Ad_GC", "To_GC"]},
+                         input_type="fasta")
+    assert kept == ["Ad_GC", "To_GC"]
+
+
+def test_10x_is_still_excluded_without_a_samplesheet(tmp_path):
+    """The directory name remains the fallback when the sheet says nothing."""
+    kept = _bridge_paths(tmp_path, None, {
+        "annotate_fastq": ["Ad_GC", "To_GC"],
+        "annotate_10x": ["tenx"],
+    })
+    assert kept == ["Ad_GC", "To_GC"]

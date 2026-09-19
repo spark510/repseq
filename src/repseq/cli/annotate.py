@@ -237,6 +237,65 @@ FINGERPRINT_IGNORE = {"skip_existing", "nproc", "top_dir"}
 
 FINGERPRINT_SUFFIX = "_annotate-params.json"
 
+_HASH_CHUNK = 1 << 20  # 1 MiB
+
+
+def _file_content_hash(path: Path) -> Optional[str]:
+    """Streaming sha256 of a file's bytes, or None if it can't be read.
+
+    Path + size alone let a same-size file swap (a re-run of an upstream
+    step that overwrites the same filename with different sequences) go
+    undetected -- two different FASTA/FASTQ files of equal byte length hash
+    identically here only if their content is actually identical.
+    """
+    h = hashlib.sha256()
+    try:
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(_HASH_CHUNK), b""):
+                h.update(chunk)
+    except OSError:
+        return None
+    return h.hexdigest()[:16]
+
+
+def _code_version() -> str:
+    """Git commit (+ '-dirty' if the tree has uncommitted changes), else the
+    package __version__.
+
+    A fingerprint built only from CLI args and the input file cannot tell a
+    stale cache from a fresh one when the *code* changed but happened to
+    leave every arg and input file untouched -- annotate.py's own logic
+    fixes, for instance. Cached once per process: repeated per-sample calls
+    within one annotate run must not each spawn `git`.
+    """
+    global _CODE_VERSION_CACHE
+    if _CODE_VERSION_CACHE is not None:
+        return _CODE_VERSION_CACHE
+    pkg_root = Path(__file__).resolve().parents[3]
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(pkg_root), "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=10,
+        )
+        commit = proc.stdout.strip() if proc.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        commit = ""
+    if commit:
+        dirty = subprocess.run(
+            ["git", "-C", str(pkg_root), "status", "--porcelain"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if dirty.returncode == 0 and dirty.stdout.strip():
+            commit += "-dirty"
+        _CODE_VERSION_CACHE = commit
+    else:
+        from repseq import __version__
+        _CODE_VERSION_CACHE = f"repseq=={__version__}"
+    return _CODE_VERSION_CACHE
+
+
+_CODE_VERSION_CACHE: Optional[str] = None
+
 
 def annotate_fingerprint(args, input_path: Path) -> dict:
     """Parameters that determine a sample's annotate output."""
@@ -251,6 +310,10 @@ def annotate_fingerprint(args, input_path: Path) -> dict:
         params["_input_size"] = str(input_path.stat().st_size)
     except OSError:
         params["_input_size"] = None
+    params["_input_hash"] = _file_content_hash(input_path)
+    # A changed annotate.py (or anything it calls) makes a cached result just
+    # as stale as a changed flag or input file.
+    params["_code_version"] = _code_version()
     return params
 
 
@@ -371,10 +434,13 @@ def main(argv: Iterable[str] | None = None) -> None:
             # done, so the heavy/light split files are never created — and the
             # tigger bridge then falls back to _qc-pass.tsv as "heavy", feeding
             # IGK/IGL rows into heavy clone inference.
-            expected = [
-                path_output_id / f"{sample_id}_qc-pass.tsv",
-                path_output_id / f"{sample_id}_qc-pass_heavy_pr.tsv",
-                path_output_id / f"{sample_id}_qc-pass_light_pr.tsv",
+            # split_db names the productive splits per locus family: heavy/light
+            # for IG, vdj/vj for TR. Listing only the IG names made the
+            # all-exist test unsatisfiable for TCR, so --skip-existing never
+            # skipped a TR sample and every rerun redid IgBLAST silently.
+            split_pr = ("heavy_pr", "light_pr") if qc_chain_type == "IG" else ("vdj_pr", "vj_pr")
+            expected = [path_output_id / f"{sample_id}_qc-pass.tsv"] + [
+                path_output_id / f"{sample_id}_qc-pass_{key}.tsv" for key in split_pr
             ]
             if all(p.exists() for p in expected):
                 # File existence alone does not make output reusable: it says

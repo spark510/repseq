@@ -16,7 +16,7 @@ from typing import List
 import pandas as pd
 
 from repseq.tcr_clone import define_tcr_clone
-from repseq.utils import parse_bool
+from repseq.utils import parse_bool, write_or_remove_output
 
 log = logging.getLogger("repseq")
 
@@ -109,51 +109,40 @@ def main(argv: list[str] | None = None) -> None:
             db_input = db_vdj
 
         # Run clone inference
-        lst_results = define_tcr_clone(
-            db=db_input,
-            v_call=args.col_v,
-            j_call=args.col_j,
-            junc_len=args.col_junc_len,
-            junc=args.col_junc,
-            cell_id=args.col_cell,
-            locus=col_locus,
+        db_passed, db_failed = define_tcr_clone(
+            df=db_input,
+            col_v=args.col_v,
+            col_j=args.col_j,
+            col_junc_len=args.col_junc_len,
+            col_junc=args.col_junc,
+            col_cell=args.col_cell,
+            col_locus=col_locus,
             single_cell_mode=single_cell_mode,
             use_only_vdj=use_only_vdj,
-            clone_id=args.col_clone,
+            col_clone=args.col_clone,
         )
 
-        db_passed = lst_results["db_passed"]
-        db_failed = lst_results["db_failed"]
-
-        # Split passed results by locus type and export
+        # Split passed/failed results by locus type and export.
+        # write_or_remove_output, not "if ... .any(): write" -- a rerun that
+        # now has no VDJ (or VJ) rows on one side must not leave an earlier
+        # run's file sitting at this same deterministic path.
+        pass_vdj_path = path_work / f"cluster-pass_partition-{out_suffix}_chain-vdj_{subj}.tsv"
+        pass_vj_path = path_work / f"cluster-pass_partition-{out_suffix}_chain-vj_{subj}.tsv"
         if db_passed is not None and len(db_passed) > 0:
-            bool_vdj = db_passed[col_locus].isin(VEC_LOCI_VDJ)
-            bool_vj = db_passed[col_locus].isin(VEC_LOCI_VJ)
+            write_or_remove_output(db_passed[db_passed[col_locus].isin(VEC_LOCI_VDJ)], pass_vdj_path)
+            write_or_remove_output(db_passed[db_passed[col_locus].isin(VEC_LOCI_VJ)], pass_vj_path)
+        else:
+            write_or_remove_output(None, pass_vdj_path)
+            write_or_remove_output(None, pass_vj_path)
 
-            if bool_vdj.any():
-                db_clust_vdj = db_passed[bool_vdj]
-                pass_vdj_path = path_work / f"cluster-pass_partition-{out_suffix}_chain-vdj_{subj}.tsv"
-                db_clust_vdj.to_csv(pass_vdj_path, sep="\t", index=False)
-
-            if bool_vj.any():
-                db_clust_vj = db_passed[bool_vj]
-                pass_vj_path = path_work / f"cluster-pass_partition-{out_suffix}_chain-vj_{subj}.tsv"
-                db_clust_vj.to_csv(pass_vj_path, sep="\t", index=False)
-
-        # Split failed results by locus type and export
+        fail_vdj_path = path_work / f"cluster-fail_partition-{out_suffix}_chain-vdj_{subj}.tsv"
+        fail_vj_path = path_work / f"cluster-fail_partition-{out_suffix}_chain-vj_{subj}.tsv"
         if db_failed is not None and len(db_failed) > 0:
-            bool_fail_vdj = db_failed[col_locus].isin(VEC_LOCI_VDJ)
-            bool_fail_vj = db_failed[col_locus].isin(VEC_LOCI_VJ)
-
-            if bool_fail_vdj.any():
-                db_failed_vdj = db_failed[bool_fail_vdj]
-                fail_vdj_path = path_work / f"cluster-fail_partition-{out_suffix}_chain-vdj_{subj}.tsv"
-                db_failed_vdj.to_csv(fail_vdj_path, sep="\t", index=False)
-
-            if bool_fail_vj.any():
-                db_failed_vj = db_failed[bool_fail_vj]
-                fail_vj_path = path_work / f"cluster-fail_partition-{out_suffix}_chain-vj_{subj}.tsv"
-                db_failed_vj.to_csv(fail_vj_path, sep="\t", index=False)
+            write_or_remove_output(db_failed[db_failed[col_locus].isin(VEC_LOCI_VDJ)], fail_vdj_path)
+            write_or_remove_output(db_failed[db_failed[col_locus].isin(VEC_LOCI_VJ)], fail_vj_path)
+        else:
+            write_or_remove_output(None, fail_vdj_path)
+            write_or_remove_output(None, fail_vj_path)
 
         # Collect germline CSV rows
         germline_row = [

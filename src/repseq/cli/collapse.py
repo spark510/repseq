@@ -91,10 +91,10 @@ def run_python_engine(args: argparse.Namespace) -> None:
             log.info(" - saved %d rows -> %s", len(db_collapsed), out_path)
 
             if args.verify:
-                log.info(" - verifying collapse (N=%d)", args.verify_n)
+                log.info(" - verifying collapse")
                 verify_collapse(
-                    db=db_collapsed,
-                    n=args.verify_n,
+                    original=db,
+                    collapsed=db_collapsed,
                     col_clone=args.col_clone,
                     col_seq=args.col_seq,
                     col_preserve=args.col_preserve,
@@ -104,6 +104,8 @@ def run_python_engine(args: argparse.Namespace) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
+    logging.basicConfig(format="%(asctime)s %(levelname)-7s %(message)s",
+                        datefmt="%H:%M:%S", level=logging.INFO)
     args = parse_args(argv)
     run_python_engine(args)
 

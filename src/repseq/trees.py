@@ -21,7 +21,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from io import StringIO
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -69,6 +69,41 @@ class CloneTree:
     parameters: Dict[str, Any] = field(default_factory=dict)
 
 
+class TreeBuildError(RuntimeError):
+    """A tree-building backend (e.g. IgPhyML) failed for one clone."""
+
+
+class PartialTreeBuildError(TreeBuildError):
+    """Some clones failed to build a tree while others succeeded.
+
+    Carries the successful trees (``.trees``) and the per-clone failures
+    (``.failures``) so a caller that wants the partial result can still get
+    it (``allow_partial=True``), without that partial result silently
+    passing as a complete one for a caller who didn't ask for it.
+    """
+
+    def __init__(self, trees: "List[CloneTree]", failures: "List[TreeBuildResult]"):
+        self.trees = trees
+        self.failures = failures
+        total = len(trees) + len(failures)
+        ids = ", ".join(f.clone_id for f in failures[:20])
+        more = f", ... ({len(failures) - 20} more)" if len(failures) > 20 else ""
+        super().__init__(
+            f"{len(failures)}/{total} clone(s) failed to build a tree: {ids}{more}. "
+            f"Pass allow_partial=True to keep the {len(trees)} successful tree(s) "
+            f"instead of raising."
+        )
+
+
+@dataclass
+class TreeBuildResult:
+    """Outcome of building one clone's tree (:func:`_build_one_tree`)."""
+    clone_id: str
+    tree: Optional[CloneTree]
+    status: str                 # "ok" or "failed"
+    error: Optional[str] = None
+
+
 # ---------------------------------------------------------------------------
 # IUPAC ambiguity codes for ASR
 # ---------------------------------------------------------------------------
@@ -80,14 +115,6 @@ _IUPAC = {
     frozenset("ACG"): "V", frozenset("ACT"): "H", frozenset("AGT"): "D",
     frozenset("CGT"): "B", frozenset("ACGT"): "N",
 }
-
-
-def _ambiguity_code(bases: set[str], threshold: float = 0.05) -> str:
-    """Convert a set of probable bases to IUPAC ambiguity code."""
-    bases = {b.upper() for b in bases if b.upper() in "ACGT"}
-    if not bases:
-        return "N"
-    return _IUPAC.get(frozenset(bases), "N")
 
 
 # ---------------------------------------------------------------------------
@@ -216,6 +243,39 @@ def format_clones(
 # Step 2: Write clone FASTA
 # ---------------------------------------------------------------------------
 
+_STOP_CODONS = {"TAA", "TAG", "TGA"}
+
+
+def _has_inframe_stop(seq: str) -> bool:
+    """True if the codon-framed sequence carries a stop.
+
+    Gap and ambiguity characters are not codons, so a triplet containing any
+    of them is skipped rather than judged -- IMGT-gapped alignments are full
+    of "..." runs and treating those as coding would report stops everywhere.
+    """
+    s = seq.upper()
+    for i in range(0, len(s) - 2, 3):
+        codon = s[i:i + 3]
+        if codon in _STOP_CODONS:
+            return True
+    return False
+
+
+def _drop_stop_codon_sequences(clone: CloneData) -> CloneData:
+    """Clone without the sequences IgPhyML would reject for an in-frame stop."""
+    bad = [sid for sid, seq in clone.sequences.items() if _has_inframe_stop(seq)]
+    if not bad:
+        return clone
+    log.warning(
+        "Clone %s: dropping %d/%d sequence(s) with an in-frame stop codon "
+        "(IgPhyML rejects the whole alignment otherwise): %s",
+        clone.clone_id, len(bad), len(clone.sequences),
+        ", ".join(bad[:5]) + (" ..." if len(bad) > 5 else ""),
+    )
+    kept = {k: v for k, v in clone.sequences.items() if k not in bad}
+    return replace(clone, sequences=kept)
+
+
 def clone_to_fasta(clone: CloneData, path: Path, trait_col: str | None = None,
                    trait_values: Dict[str, str] | None = None,
                    codon_pad: bool = True) -> None:
@@ -334,6 +394,7 @@ def build_igphyml(
     omega: str | None = None,
     asrc: float = 0.95,
     tmpdir: Path | None = None,
+    fallback_method: str | None = None,
 ) -> CloneTree:
     """Build tree using IgPhyML (HLP codon model).
 
@@ -347,14 +408,42 @@ def build_igphyml(
         motifs: Motif model (e.g., "FCH" for full context hotspots)
         hotness: Hotness parameters
         asrc: ASR confidence threshold
+        fallback_method: what to do if the IgPhyML run itself fails (not: the
+            executable missing, which always raises). ``None`` (default)
+            raises :class:`TreeBuildError` -- silently substituting a
+            different method for a caller who explicitly asked for IgPhyML
+            risks the substitute being mistaken for an IgPhyML tree if the
+            log warning is missed. Pass ``"parsimony"`` to fall back to
+            :func:`build_parsimony` instead; the returned tree then records
+            ``requested_method``, ``actual_method`` and ``fallback_reason``
+            in ``.parameters`` so the substitution stays visible downstream.
+
+    Raises:
+        TreeBuildError: igphyml is not installed, or a stage failed and
+            ``fallback_method`` was not set to request a substitute.
     """
     if igphyml_bin is None:
         igphyml_bin = shutil.which("igphyml")
     if not igphyml_bin:
-        raise RuntimeError("igphyml not found. Install: conda install -c bioconda igphyml")
+        raise TreeBuildError("igphyml not found. Install: conda install -c bioconda igphyml")
 
-    workdir = Path(tmpdir) if tmpdir else Path(tempfile.mkdtemp(prefix="repseq_igphyml_"))
+    # Resolved, because the repfile below records the FASTA's path as text and
+    # IgPhyML then reads it with cwd=workdir. A relative tmpdir (e.g. the CLI's
+    # "<out>/tmp") therefore produced a repfile entry that resolved against the
+    # wrong directory, and every clone failed with "The alignment file ... does
+    # not exist" -- silently, since IgPhyML reports that on stdout and still
+    # exits non-zero with an empty stderr.
+    workdir = (Path(tmpdir) if tmpdir else Path(tempfile.mkdtemp(prefix="repseq_igphyml_"))).resolve()
     workdir.mkdir(parents=True, exist_ok=True)
+
+    # IgPhyML is a codon model and refuses the whole alignment if any taxon
+    # carries an in-frame stop ("Impossible to continue. Remove stop codon
+    # sites across all sequences and try again"), which it reports on stdout
+    # while exiting with an empty stderr -- so one bad sequence used to sink
+    # the clone with no visible reason. Sequences can reach here with a stop
+    # despite productive==T, e.g. when SHM introduces one outside the region
+    # the productivity call inspects. Drop those few and keep the clone.
+    clone = _drop_stop_codon_sequences(clone)
 
     # Write FASTA
     fasta_path = workdir / f"{clone.clone_id}.fasta"
@@ -380,12 +469,24 @@ def build_igphyml(
         "-m", "GY",
         "--run_id", "gy",
     ]
+    def _fallback_or_raise(stage: str, stderr: str) -> CloneTree:
+        reason = f"IgPhyML {stage} failed (clone {clone.clone_id}): {stderr[:500]}"
+        if fallback_method != "parsimony":
+            raise TreeBuildError(
+                f"{reason}. Pass fallback_method='parsimony' to substitute a "
+                f"parsimony tree instead of raising."
+            )
+        log.warning("%s -- falling back to parsimony", reason)
+        tree = build_parsimony(clone, tmpdir=workdir)
+        tree.parameters.update(requested_method="igphyml",
+                               actual_method=tree.method,
+                               fallback_reason=reason)
+        return tree
+
     log.debug("IgPhyML GY94: %s", " ".join(cmd_gy))
     result = subprocess.run(cmd_gy, capture_output=True, text=True, cwd=str(workdir))
     if result.returncode != 0:
-        log.warning("IgPhyML GY94 failed: %s", result.stderr[:500])
-        # Fallback to parsimony
-        return build_parsimony(clone, tmpdir=workdir)
+        return _fallback_or_raise("GY94", result.stderr)
 
     # Extract omega from GY stage
     if omega is None:
@@ -410,8 +511,7 @@ def build_igphyml(
     log.debug("IgPhyML HLP: %s", " ".join(cmd_hlp))
     result = subprocess.run(cmd_hlp, capture_output=True, text=True, cwd=str(workdir))
     if result.returncode != 0:
-        log.warning("IgPhyML HLP failed: %s", result.stderr[:500])
-        return build_parsimony(clone, tmpdir=workdir)
+        return _fallback_or_raise("HLP", result.stderr)
 
     # Parse output
     tree = _parse_igphyml_output(workdir, clone, "hlp")
@@ -506,20 +606,26 @@ def _parse_asr_sequences(workdir: Path, clone: CloneData, run_id: str) -> List[T
 # Step 4: Main entry point
 # ---------------------------------------------------------------------------
 
-def _build_one_tree(args: tuple) -> CloneTree | None:
+def _build_one_tree(args: tuple) -> TreeBuildResult:
     """Worker for parallel tree building."""
     clone, method, igphyml_bin, nproc_per_clone, clone_dir, kwargs = args
     clone_dir = Path(clone_dir)
     clone_dir.mkdir(parents=True, exist_ok=True)
     try:
         if method == "igphyml":
-            return build_igphyml(clone, igphyml_bin=igphyml_bin,
+            tree = build_igphyml(clone, igphyml_bin=igphyml_bin,
                                  nproc=nproc_per_clone, tmpdir=clone_dir, **kwargs)
         else:
-            return build_parsimony(clone, tmpdir=clone_dir)
-    except Exception as e:
+            tree = build_parsimony(clone, tmpdir=clone_dir)
+    except (TreeBuildError, subprocess.CalledProcessError, OSError) as e:
+        # Expected failure modes of an external tool: missing binary, a
+        # non-zero exit, a filesystem error. Anything else (KeyError,
+        # TypeError, ...) is a bug in this code, not "this clone failed",
+        # and must propagate so it isn't mistaken for the former.
         log.warning("Failed to build tree for clone %s: %s", clone.clone_id, e)
-        return None
+        return TreeBuildResult(clone_id=clone.clone_id, tree=None,
+                               status="failed", error=str(e))
+    return TreeBuildResult(clone_id=clone.clone_id, tree=tree, status="ok")
 
 
 def get_trees(
@@ -529,6 +635,7 @@ def get_trees(
     nproc: int = 1,
     parallel_clones: int = 0,
     tmpdir: str | None = None,
+    allow_partial: bool = True,
     **kwargs,
 ) -> List[CloneTree]:
     """Build phylogenetic trees for a list of clones.
@@ -540,12 +647,31 @@ def get_trees(
         parallel_clones: Number of clones to process in parallel.
                          0 = auto (nproc for parsimony, nproc/2 for igphyml).
                          Each clone gets nproc//parallel_clones threads.
+        allow_partial: if True (default, preserves prior behaviour), a failed
+            clone is dropped and logged (see the "Built N/M trees" summary);
+            the successful trees are returned as before. Pass False to raise
+            :class:`PartialTreeBuildError` instead when any clone fails --
+            it carries the successful trees on ``.trees`` and the failures
+            on ``.failures``, so a caller that wants to enforce "all or
+            nothing" (e.g. :func:`run_tree_pipeline`, which does) can still
+            recover what succeeded.
         **kwargs: Passed to the builder function
 
     Returns:
-        List of CloneTree objects
+        List of CloneTree objects (one per clone that built successfully).
+
+    Raises:
+        ValueError: ``nproc < 1``.
+        PartialTreeBuildError: one or more clones failed and
+            ``allow_partial`` is False.
     """
     from concurrent.futures import ProcessPoolExecutor
+
+    if not clones:
+        log.info("get_trees: no clones to build.")
+        return []
+    if nproc < 1:
+        raise ValueError(f"nproc must be >= 1, got {nproc}")
 
     work = Path(tmpdir) if tmpdir else Path(tempfile.mkdtemp(prefix="repseq_trees_"))
     work.mkdir(parents=True, exist_ok=True)
@@ -568,23 +694,30 @@ def get_trees(
         for clone in clones
     ]
 
-    trees = []
+    results: List[TreeBuildResult] = []
     if parallel_clones > 1:
         with ProcessPoolExecutor(max_workers=parallel_clones) as ex:
             for i, result in enumerate(ex.map(_build_one_tree, tasks)):
-                if result is not None:
-                    trees.append(result)
+                results.append(result)
                 if (i + 1) % 10 == 0 or i + 1 == len(clones):
                     log.info("  Progress: %d/%d trees", i + 1, len(clones))
     else:
         for i, t in enumerate(tasks):
             result = _build_one_tree(t)
-            if result is not None:
-                trees.append(result)
+            results.append(result)
             if (i + 1) % 10 == 0 or i + 1 == len(clones):
                 log.info("  Progress: %d/%d trees", i + 1, len(clones))
 
+    trees = [r.tree for r in results if r.status == "ok" and r.tree is not None]
+    failed = [r for r in results if r.status == "failed"]
+
     log.info("Built %d/%d trees", len(trees), len(clones))
+    if failed:
+        for r in failed:
+            log.warning("  clone %s failed: %s", r.clone_id, r.error)
+        if not allow_partial:
+            raise PartialTreeBuildError(trees, failed)
+
     return trees
 
 
@@ -647,28 +780,78 @@ def collapse_identical_nodes(tree: CloneTree) -> CloneTree:
 # Step 6: Visualization
 # ---------------------------------------------------------------------------
 
+def _tree_coordinates(phylo_tree) -> tuple[dict, dict]:
+    """(x, y) per clade for a rectangular phylogram.
+
+    x is the distance from the root along branches, y places terminals on
+    consecutive integers in drawing order and every internal node at the
+    midpoint of its children -- the standard layout, computed here rather
+    than taken from Bio.Phylo.draw because that function only rasterises
+    onto an axes and never exposes where it put anything, which is exactly
+    what per-tip trait markers need.
+    """
+    depths = phylo_tree.depths()
+    if not depths or set(depths.values()) == {0}:
+        # A topology-only newick (no branch lengths) collapses every node onto
+        # x=0; fall back to counting edges so the tree is still readable.
+        depths = phylo_tree.depths(unit_branch_lengths=True)
+
+    y: dict = {}
+    for i, tip in enumerate(phylo_tree.get_terminals()):
+        y[tip] = float(i)
+
+    def _assign(clade):
+        if clade.is_terminal():
+            return y[clade]
+        vals = [_assign(c) for c in clade.clades]
+        y[clade] = (min(vals) + max(vals)) / 2.0
+        return y[clade]
+
+    _assign(phylo_tree.root)
+    return depths, y
+
+
 def plot_tree(
     tree: CloneTree,
     output: str | Path | None = None,
     trait_col: str | None = None,
     trait_map: Dict[str, str] | None = None,
     color_map: Dict[str, str] | None = None,
+    shape_trait_map: Dict[str, str] | None = None,
+    shape_map: Dict[str, str] | None = None,
+    color_title: str | None = None,
+    shape_title: str | None = None,
     layout: str = "rectangular",
     show_scale: bool = True,
     title: str | None = None,
     figsize: Tuple[float, float] = (10, 8),
     tip_size: float = 8,
     label_size: float = 7,
+    show_labels: bool | None = None,
+    legend: bool = True,
+    germline_label: str = "GERM",
 ) -> Any:
     """Plot a phylogenetic tree using matplotlib + Bio.Phylo.
+
+    Tips can carry two independent annotations at once: ``trait_map`` +
+    ``color_map`` set the marker colour, ``shape_trait_map`` + ``shape_map``
+    set the marker shape. Keeping them separate is what lets one plot show,
+    say, cell type as colour and tissue as shape without multiplying the two
+    into one unreadable legend.
 
     Args:
         tree: CloneTree object
         output: Save path (PDF/PNG). None = display.
-        trait_col: Color tips by this trait
-        trait_map: {seq_id: trait_value} for coloring
-        color_map: {trait_value: color}
-        layout: "rectangular" or "circular"
+        trait_col: Name of the colour trait, used for the legend heading.
+        trait_map: {seq_id: value} deciding each tip's colour
+        color_map: {value: matplotlib colour}
+        shape_trait_map: {seq_id: value} deciding each tip's marker
+        shape_map: {value: matplotlib marker, e.g. "o", "^", "s"}
+        color_title / shape_title: legend headings (default: the trait names)
+        show_labels: draw tip labels. Default: only when <= 40 tips, since
+            hundreds of overlapping labels render as a black band.
+        germline_label: tip name treated as the germline root; drawn as a
+            black star and kept out of the trait legends.
     """
     import matplotlib
     if output:
@@ -688,21 +871,90 @@ def plot_tree(
     handle = StringIO(tree.newick)
     phylo_tree = BioPhylo.read(handle, "newick")
 
+    x, y = _tree_coordinates(phylo_tree)
+    tips = phylo_tree.get_terminals()
+    if show_labels is None:
+        show_labels = len(tips) <= 40
+
     fig, ax = plt.subplots(1, 1, figsize=figsize)
 
-    # Draw tree
-    BioPhylo.draw(phylo_tree, axes=ax, do_show=False, label_func=lambda c: c.name or "")
+    # Branches, drawn directly: a horizontal segment per clade from its parent's
+    # x to its own, and one vertical connector per internal node spanning its
+    # children. Bio.Phylo.draw would do this too, but it also owns the axes and
+    # gives back no coordinates, so the trait markers below could not be placed.
+    for clade in phylo_tree.find_clades(order="level"):
+        if clade.clades:
+            ys = [y[c] for c in clade.clades]
+            ax.plot([x[clade], x[clade]], [min(ys), max(ys)],
+                    color="#4A4A4A", linewidth=0.7, zorder=1)
+        for child in clade.clades:
+            ax.plot([x[clade], x[child]], [y[child], y[child]],
+                    color="#4A4A4A", linewidth=0.7, zorder=1)
 
-    # Color tips by trait
-    if trait_map and color_map:
-        for tip in phylo_tree.get_terminals():
-            if tip.name in trait_map:
-                trait_val = trait_map[tip.name]
-                color = color_map.get(trait_val, "gray")
-                # Find the tip in the plot and color it
-                # (simplified — full implementation would use custom drawing)
+    # Tip markers: colour and shape are independent annotations, so group tips
+    # by the (colour value, shape value) pair and scatter each group once.
+    groups: dict = {}
+    germline_pts: list = []
+    for tip in tips:
+        name = tip.name or ""
+        if name == germline_label:
+            germline_pts.append((x[tip], y[tip]))
+            continue
+        cval = (trait_map or {}).get(name)
+        sval = (shape_trait_map or {}).get(name)
+        groups.setdefault((cval, sval), []).append((x[tip], y[tip]))
 
-    title_text = title or f"Clone {tree.clone_id} ({tree.method})"
+    for (cval, sval), pts in groups.items():
+        color = (color_map or {}).get(cval, "#8C8C8C")
+        marker = (shape_map or {}).get(sval, "o")
+        ax.scatter([p[0] for p in pts], [p[1] for p in pts],
+                   s=tip_size ** 2 / 4, c=color, marker=marker,
+                   edgecolors="white", linewidths=0.3, zorder=3)
+
+    if germline_pts:
+        ax.scatter([p[0] for p in germline_pts], [p[1] for p in germline_pts],
+                   s=tip_size ** 2 / 2, c="black", marker="*", zorder=4)
+
+    if show_labels:
+        span = max(x.values()) or 1.0
+        for tip in tips:
+            ax.text(x[tip] + span * 0.005, y[tip], tip.name or "",
+                    fontsize=label_size, va="center")
+
+    # Two legends, because colour and shape answer different questions and a
+    # combined one would list every product of the two.
+    if legend and (color_map or shape_map):
+        from matplotlib.lines import Line2D
+        handles, labels = [], []
+        present_c = {c for c, _ in groups}
+        for val, col in (color_map or {}).items():
+            if val in present_c:
+                handles.append(Line2D([], [], marker="o", linestyle="", color=col, markersize=6))
+                labels.append(str(val))
+        present_s = {s for _, s in groups}
+        for val, mk in (shape_map or {}).items():
+            if val in present_s:
+                handles.append(Line2D([], [], marker=mk, linestyle="", color="#4A4A4A", markersize=6))
+                labels.append(str(val))
+        if germline_pts:
+            handles.append(Line2D([], [], marker="*", linestyle="", color="black", markersize=9))
+            labels.append(germline_label)
+        if handles:
+            ct = color_title or trait_col or "trait"
+            st = shape_title or "shape"
+            ax.legend(handles, labels, loc="center left", bbox_to_anchor=(1.01, 0.5),
+                      frameon=False, fontsize=8,
+                      title=f"color: {ct}\nshape: {st}", title_fontsize=8)
+
+    ax.set_yticks([])
+    for side in ("top", "right", "left"):
+        ax.spines[side].set_visible(False)
+    ax.set_xlabel("branch length (substitutions/site)" if show_scale else "")
+    if not show_scale:
+        ax.set_xticks([])
+    ax.set_ylim(-1, len(tips))
+
+    title_text = title or f"Clone {tree.clone_id} ({tree.method}, {len(tips)} tips)"
     ax.set_title(title_text, fontsize=12)
 
     if output:
@@ -756,7 +1008,9 @@ def reconstruct_traits(
         log.warning("igphyml not found, skipping trait reconstruction")
         return {}
 
-    workdir = Path(tmpdir) if tmpdir else Path(tempfile.mkdtemp(prefix="repseq_trait_"))
+    # Resolved for the same reason as in build_igphyml: the repfile records
+    # paths as text and IgPhyML reads them with cwd=workdir.
+    workdir = (Path(tmpdir) if tmpdir else Path(tempfile.mkdtemp(prefix="repseq_trait_"))).resolve()
     workdir.mkdir(parents=True, exist_ok=True)
 
     # Write FASTA with trait annotation
@@ -887,7 +1141,14 @@ def run_tree_pipeline(
         log.warning("No clones with >= %d sequences", min_seq)
         return pd.DataFrame()
 
-    # Build trees
+    # Build trees. IgPhyML failing on one clone is a per-clone event (a hard
+    # alignment, a numeric error), not a reason to return that clone with no
+    # tree at all: get_trees runs with allow_partial=True, so an unhandled
+    # failure just drops the clone from the output with only a log line. Ask
+    # for the parsimony substitute unless the caller chose otherwise, and
+    # record which clones took it (build_igphyml sets actual_method /
+    # fallback_reason in the tree's parameters).
+    kwargs.setdefault("fallback_method", "parsimony")
     trees = get_trees(clones, method=method, nproc=nproc,
                       parallel_clones=parallel_clones, tmpdir=str(out / "tmp"), **kwargs)
 

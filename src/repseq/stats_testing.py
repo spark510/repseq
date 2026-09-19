@@ -142,8 +142,9 @@ def _run_permutation_test(
     to the permutation/p-value logic doesn't need to be made twice.
 
     Returns {"statistic": observed, "p_value": ...}. NaN-valued permutation
-    draws (e.g. a degenerate resample) are excluded from the count but still
-    consume a permutation, matching how the two callers already handled it.
+    draws (e.g. a degenerate resample) are excluded from both the count and
+    the denominator, so they cannot make an untestable comparison look more
+    significant than a comparison with fewer excluded draws.
     """
     observed = stat_fn(observed_mask)
     if np.isnan(observed):
@@ -154,16 +155,32 @@ def _run_permutation_test(
 
     rng = np.random.default_rng(seed)
     count_ge = 0
+    n_valid = 0
     for _ in range(n_perm):
         perm = rng.permutation(n_total)
         perm_mask = np.zeros(n_total, dtype=bool)
         perm_mask[perm[:n_a]] = True
         stat = stat_fn(perm_mask)
-        if not np.isnan(stat) and stat >= observed:
+        if np.isnan(stat):
+            # Dropping it from the numerator only, while keeping it in a
+            # fixed n_perm+1 denominator, deflates p_value below the true 1.0
+            # whenever the observed statistic is already the null's minimum
+            # (e.g. two identical groups) -- every valid permutation ties it,
+            # but excluded ones silently count as "less extreme".
+            continue
+        n_valid += 1
+        if stat >= observed:
             count_ge += 1
 
-    p_value = (1 + count_ge) / (n_perm + 1)
-    return {"statistic": observed, "p_value": p_value}
+    if n_valid == 0:
+        # Every permutation was degenerate: the null distribution was never
+        # actually computed, so there is no evidence either way. (1+0)/(0+1)
+        # == 1.0 would report "definitely not significant", which claims the
+        # opposite of "untestable".
+        return {"statistic": observed, "p_value": float("nan"), "n_valid_perm": 0}
+
+    p_value = (1 + count_ge) / (n_valid + 1)
+    return {"statistic": observed, "p_value": p_value, "n_valid_perm": n_valid}
 
 
 def _blocked_usage_test(work: pd.DataFrame, col_group: str, group_a, group_b,
@@ -288,6 +305,8 @@ def permutation_test_gene_usage(
         sequences, clones if ``col_clone`` given, or blocks if ``col_block``
         given -- per group).
     """
+    if n_perm < 1:
+        raise ValueError(f"n_perm must be >= 1; got {n_perm}")
     _require_columns(db, [col_gene, col_group, col_clone, col_block])
 
     work = db[db[col_group].isin([group_a, group_b])].copy()
@@ -473,6 +492,8 @@ def permutation_test_clone_size(
         counts are (clone, group) observations, not unique clones: a clone
         seen in both groups contributes one observation to each.
     """
+    if n_perm < 1:
+        raise ValueError(f"n_perm must be >= 1; got {n_perm}")
     _require_columns(db, [col_clone, col_group, col_count])
 
     sizes_df = _clone_size_table(db, col_clone, col_group, group_a, group_b,
@@ -541,7 +562,7 @@ def _run_pairwise_tests(
 
     Returns:
         Tidy DataFrame: ``group_a``, ``group_b``, *extra_columns*,
-        ``statistic``, ``p_value``, ``n_perm``, ``p_adj``.
+        ``statistic``, ``p_value``, ``n_perm``, ``n_valid_perm``, ``p_adj``.
     """
     if col_group not in db.columns:
         raise ValueError(f"Missing column: {col_group}")
@@ -566,6 +587,10 @@ def _run_pairwise_tests(
             "statistic": res["statistic"],
             "p_value": res["p_value"],
             "n_perm": res["n_perm"],
+            # Permutations actually usable for the null distribution -- the
+            # exact-enumeration path (col_block) has no degenerate draws to
+            # exclude, so every enumerated assignment counts as valid there.
+            "n_valid_perm": res.get("n_valid_perm", res["n_perm"]),
         })
 
     out = pd.DataFrame.from_records(records)

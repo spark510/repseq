@@ -2,7 +2,9 @@
 """Shared utility functions for BCR/TCR pipeline modules."""
 
 from __future__ import annotations
+import os
 import re
+from pathlib import Path
 from typing import TYPE_CHECKING, Iterable, Optional, Sequence
 import numpy as np
 
@@ -52,6 +54,37 @@ def write_airr_table(df: "pd.DataFrame", path, **kwargs) -> None:
         sep = "\t"
     kwargs.setdefault("index", False)
     df.to_csv(path, sep=sep, **kwargs)
+
+
+def write_or_remove_output(df: Optional["pd.DataFrame"], path, **kwargs) -> Optional[str]:
+    """Write ``df`` to ``path``, or remove a stale file there when it's empty/None.
+
+    A pipeline step that legitimately produces zero output rows must not
+    leave an *earlier* run's file sitting at the same deterministic path --
+    a downstream stage reading that path (or a glob over the directory)
+    would then mistake the previous run's result for this one's. Writes
+    atomically (temp file + ``os.replace``) so a reader never observes a
+    half-written file either.
+
+    Args:
+        df: the table to write, or ``None``/empty to signal "no output".
+        path: destination path. Delimiter is picked from its extension
+            (see :func:`write_airr_table`).
+        **kwargs: forwarded to :func:`write_airr_table`.
+
+    Returns:
+        ``str(path)`` if a file was written, ``None`` if nothing was written
+        (and any stale file at ``path`` was removed).
+    """
+    path = Path(path)
+    if df is not None and len(df) > 0:
+        tmp = path.with_name(path.name + ".tmp")
+        write_airr_table(df, tmp, **kwargs)
+        os.replace(tmp, path)
+        return str(path)
+    if path.exists():
+        path.unlink()
+    return None
 
 
 # Trailing '_contig_N' (Cell Ranger / IgBLAST contig suffix).

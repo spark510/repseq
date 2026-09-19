@@ -1,0 +1,45 @@
+# All-HN (merged) input, re-run on the CURRENT basis: own-subject mAb panel,
+# latest IMGT release, and the seq_type/tissue/cell_type + collapse fixes.
+# The earlier merged run predates those, so its mAb rows were partly eaten
+# by duplicate collapse. pRESTO output is reused from the NFS copy.
+# instead of the SNU08-comparable 202518-3 archive.
+
+run_id: "snu11_adto_mab_merged_ownmab"
+run_type: "bulk"
+dataset_root: "/home/scpark/repseq/output"
+
+conda_env: "repseq"
+
+samplesheet: "/home/scpark/repseq/data/adto_bulk_bcr/samplesheet_SNU11_adto_bulk_mab_merged_ownmab.csv"
+input_type: "fastq"
+
+igblast_dirname: "igblast_db_202631-1"
+imgt_release: "IMGT_vquest_release202631-1"
+species: "Homo_sapiens"
+locus: "IG"
+organism: "human"
+seqtype: "Ig"
+imgt_v: "imgt_human_ig_v"
+imgt_d: "imgt_human_ig_d"
+imgt_j: "imgt_human_ig_j"
+
+run_igblast: true
+annotate_c: false
+clone_threshold: "0.15"
+heavy_segment_limits: "19,312"
+nproc: 4
+
+run_collapse: true
+run_tigger: true
+
+preprocess:
+  protocol: "abseq"
+  sample_workers: 3
+  primer_r1: "/home/scpark/repseq/protocols/AbSeq/AbSeq_R1_Human_IG_Primers.fasta"
+  primer_r2: "/home/scpark/repseq/protocols/AbSeq/AbSeq_R2_TS.fasta"
+  path_ic:   "/home/scpark/repseq/protocols/AbSeq/AbSeq_Human_IG_InternalCRegion.fasta"
+  ref_v:     "/home/scpark/repseq/output/ref_germline/imgt_select/IMGT_vquest_release202631-1/Homo_sapiens/IG/concat_no_dup_V.fasta"
+  mp_uidlen: 17
+  run_phix_removal: "false"
+  phix_exists: "false"
+  coord: "illumina"

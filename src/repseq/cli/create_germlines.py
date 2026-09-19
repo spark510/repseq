@@ -41,6 +41,8 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: Iterable[str] | None = None) -> None:
+    logging.basicConfig(format="%(asctime)s %(levelname)-7s %(message)s",
+                        datefmt="%H:%M:%S", level=logging.INFO)
     args = parse_args(argv)
 
     path_csv = Path(args.path_csv).expanduser().resolve()
@@ -57,6 +59,24 @@ def main(argv: Iterable[str] | None = None) -> None:
     log.info("HEAVY_LIGHT: %s", heavy_light)
     log.info("Input csv: %s", path_csv)
     log.info("References: V=%s D=%s J=%s", args.path_ref_v, args.path_ref_d, args.path_ref_j)
+
+    # The V reference MUST be IMGT-gapped. sequence_alignment is IMGT-gapped
+    # and v_germline_end is a gapped column index, so an ungapped reference
+    # silently frameshifts every reconstructed germline from the first IMGT
+    # gap onward -- yielding germlines that disagree with their own sequence
+    # at ~half of all positions and an impossible ~70% mutation frequency,
+    # with nothing in the output marking it as wrong. Fail loudly instead.
+    from repseq.germline import has_imgt_gaps, read_germline_fastas
+    _v_refs = read_germline_fastas([args.path_ref_v])
+    if _v_refs and not any(has_imgt_gaps(s) for s in _v_refs.values()):
+        raise SystemExit(
+            f"V reference {args.path_ref_v} contains no IMGT gap characters. "
+            "create_germlines requires the IMGT-GAPPED V reference (e.g. "
+            "concat_gapped_V.fasta), because sequence_alignment is IMGT-gapped "
+            "and v_germline_end indexes gapped alignment columns. Using an "
+            "ungapped reference silently produces frameshifted germlines and "
+            "grossly inflated mutation frequencies."
+        )
 
     with path_csv.open(newline="") as fh:
         reader = csv.reader(fh)
@@ -79,6 +99,15 @@ def main(argv: Iterable[str] | None = None) -> None:
                 input_path = row[2]
 
             log.info(" - %s: %s", chain, input_path)
+
+            # An empty field is not a path. Ragged rows in
+            # subj_info_createGermlines.csv (a subject with no light output
+            # next to one that has it) pad to "", and Path("") is Path(".") --
+            # which exists, so the guard below would wave a directory through
+            # into pd.read_csv and abort the whole step.
+            if not str(input_path).strip():
+                log.warning("Row %d has an empty %s path; skipping", idx, chain)
+                continue
 
             if not Path(input_path).exists():
                 log.warning("Input file does not exist: %s", input_path)

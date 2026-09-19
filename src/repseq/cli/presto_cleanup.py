@@ -20,24 +20,30 @@ import sys
 from pathlib import Path
 
 
-def count_seqs(path: Path) -> int:
-    """Count sequences in FASTQ(.gz) or FASTA file."""
+def count_seqs(path: Path) -> tuple[int, str | None]:
+    """Count sequences in FASTQ(.gz) or FASTA file.
+
+    Returns ``(count, error)``. ``error`` is None on success; on failure
+    (corrupt gzip, permission error, ...) ``count`` is 0 and ``error``
+    describes the cause, rather than a sentinel int a caller could mistake
+    for a real (if surprising) count.
+    """
     name = path.name
     if not path.exists():
-        return 0
+        return 0, None
     try:
         if name.endswith(".fastq.gz"):
             with gzip.open(path, "rt") as f:
-                return sum(1 for _ in f) // 4
+                return sum(1 for _ in f) // 4, None
         elif name.endswith(".fastq"):
             with open(path) as f:
-                return sum(1 for _ in f) // 4
+                return sum(1 for _ in f) // 4, None
         elif name.endswith(".fasta"):
             with open(path) as f:
-                return sum(1 for line in f if line.startswith(">"))
-    except Exception:
-        return -1
-    return 0
+                return sum(1 for line in f if line.startswith(">")), None
+    except (OSError, EOFError, UnicodeDecodeError) as e:
+        return 0, str(e)
+    return 0, None
 
 
 # Files to KEEP after cleanup (final outputs)
@@ -90,7 +96,7 @@ def summarize_sample(sample_dir: Path) -> list[dict]:
         key=lambda p: p.stat().st_mtime,
     )
     for f in seq_files:
-        n = count_seqs(f)
+        n, error = count_seqs(f)
         size_mb = f.stat().st_size / (1024 * 1024)
         step = classify_step(f.name)
         is_final = any(pat in f.name for pat in KEEP_PATTERNS)
@@ -100,6 +106,7 @@ def summarize_sample(sample_dir: Path) -> list[dict]:
             "sequences": n,
             "size_MB": round(size_mb, 1),
             "keep": is_final,
+            "scan_error": error or "",
         })
     return rows
 
@@ -109,6 +116,12 @@ def main():
     parser.add_argument("presto_dir", help="Path to the presto output directory (contains sample subdirs)")
     parser.add_argument("--clean", action="store_true", help="Remove intermediate files after logging")
     parser.add_argument("--output", "-o", default=None, help="Output TSV path (default: presto_dir/presto_summary.tsv)")
+    parser.add_argument("--force-clean-with-scan-errors", action="store_true",
+                        help="Proceed with --clean even though some files could not "
+                             "be read (corrupt gzip, permission error, ...) and delete "
+                             "them anyway. Off by default: --clean aborts instead, since "
+                             "an unreadable file's content -- and whether it's safe to "
+                             "discard -- was never actually verified.")
     args = parser.parse_args()
 
     presto_dir = Path(args.presto_dir)
@@ -130,7 +143,7 @@ def main():
         all_rows.extend(rows)
 
     # Write summary TSV
-    fields = ["sample", "step", "file", "sequences", "size_MB", "keep"]
+    fields = ["sample", "step", "file", "sequences", "size_MB", "keep", "scan_error"]
     with open(out_path, "w", newline="") as fh:
         writer = csv.DictWriter(fh, fieldnames=fields, delimiter="\t")
         writer.writeheader()
@@ -142,10 +155,25 @@ def main():
     print("-" * 75)
     for r in all_rows:
         mark = "✓" if r["keep"] else ""
-        print(f"{r['sample']:<20} {r['step']:<28} {r['sequences']:>10,} {r['size_MB']:>8.1f} {mark}")
+        seqs = f"ERROR: {r['scan_error']}" if r["scan_error"] else f"{r['sequences']:,}"
+        print(f"{r['sample']:<20} {r['step']:<28} {seqs:>10} {r['size_MB']:>8.1f} {mark}")
+
+    scan_errors = [r for r in all_rows if r["scan_error"]]
+    if scan_errors:
+        print(f"\n{len(scan_errors)} file(s) could not be read:", file=sys.stderr)
+        for r in scan_errors:
+            print(f"  {r['sample']}/{r['file']}: {r['scan_error']}", file=sys.stderr)
 
     # Cleanup
     if args.clean:
+        if scan_errors and not args.force_clean_with_scan_errors:
+            print(
+                f"\nERROR: --clean aborted: {len(scan_errors)} file(s) could not be "
+                f"verified (see above) -- content, and whether they're safe to "
+                f"delete, is unknown. Pass --force-clean-with-scan-errors to delete "
+                f"them anyway.", file=sys.stderr)
+            sys.exit(1)
+
         removed_mb = 0
         removed_n = 0
         # Remove intermediate sequence files

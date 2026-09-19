@@ -40,6 +40,24 @@ MAKEIGBLASTDB_BIN = CONDA_ENV / "bin" / "makeigblastdb"
 SPECIES_DIR = "Homo_sapiens"
 LOCUS_DIR = "IG"
 
+# Per-locus chain composition (which chains have which V/D/J segments).
+LOCUS_SEGMENTS = {
+    "IG": {
+        "V": ["IGH", "IGK", "IGL"],
+        "D": ["IGH"],               # only heavy chain has D
+        "J": ["IGH", "IGK", "IGL"],
+    },
+    "TR": {
+        "V": ["TRA", "TRB", "TRG", "TRD"],
+        "D": ["TRB", "TRD"],        # TRA/TRG have no D segment
+        "J": ["TRA", "TRB", "TRG", "TRD"],
+    },
+}
+LOCUS_DB_NAMES = {
+    "IG": {"V": "imgt_human_ig_v", "D": "imgt_human_ig_d", "J": "imgt_human_ig_j"},
+    "TR": {"V": "imgt_human_tr_v", "D": "imgt_human_tr_d", "J": "imgt_human_tr_j"},
+}
+
 
 def _resolve_imgt_release(imgtdb_dir: Path, imgt_release: str | None) -> str:
     """Resolve IMGT release label: CLI arg > latest version in imgtdb > error.
@@ -110,11 +128,17 @@ def merge_chain_fastas(
     segment: str,  # V, D, or J
     chains: list[str],  # e.g. ["IGH", "IGK", "IGL"]
     functional_only: bool = True,
+    gapped: bool = False,
 ) -> str:
     """Merge FASTA files for all chains of a given segment.
 
     When functional_only=True (default), only sequences with IMGT functionality
     'F' or '(F)' are included. Pseudogenes ('P') and ORFs ('ORF') are excluded.
+
+    When gapped=True, reads from the "_gapped" IMGT-numbered source (fetched
+    via fetch_imgt.py's query=7.1) and keeps '.' spacers instead of stripping
+    them — MakeDb.py/Change-O requires these to align D/J junctions; without
+    them it fails every sequence ("Junction does not match... position 310").
     """
     import re
 
@@ -131,15 +155,17 @@ def merge_chain_fastas(
         return header.split()[0].strip(), "F"
 
     def clean_sequence(seq: str) -> str:
-        return re.sub(r"[.\-]", "", seq).upper()
+        pattern = r"[\-]" if gapped else r"[.\-]"
+        return re.sub(pattern, "", seq).upper()
 
     records: list[tuple[str, str]] = []
     seen: set[str] = set()
     n_skipped = 0
 
+    suffix = "_gapped" if gapped else ""
     for chain in chains:
         # Support both versioned (<imgtdb>/<release>/human/vdj/) and legacy (<imgtdb>/human/vdj/)
-        fpath = imgtdb_dir / "human" / "vdj" / f"imgt_human_{chain}_{segment}.fasta"
+        fpath = imgtdb_dir / "human" / "vdj" / f"imgt_human_{chain}_{segment}{suffix}.fasta"
         if not fpath.exists():
             log(f"  WARNING: {fpath} not found, skipping")
             continue
@@ -184,7 +210,8 @@ def merge_chain_fastas(
     return "\n".join(lines) + "\n" if lines else ""
 
 
-def setup(imgtdb: str, output: str, imgt_release: str | None = None, dry_run: bool = False) -> None:
+def setup(imgtdb: str, output: str, imgt_release: str | None = None, dry_run: bool = False,
+          locus: str = "IG") -> None:
     imgtdb_dir = Path(imgtdb).resolve()
     out_dir = Path(output).resolve()
 
@@ -215,7 +242,7 @@ def setup(imgtdb: str, output: str, imgt_release: str | None = None, dry_run: bo
     bin_dir = igblast_db / "bin"
     imgt_root = (
         out_dir / "ref_germline" / "imgt_select"
-        / release_label / SPECIES_DIR / LOCUS_DIR
+        / release_label / SPECIES_DIR / locus
     )
 
     log("[1/4] Creating directories...")
@@ -232,16 +259,8 @@ def setup(imgtdb: str, output: str, imgt_release: str | None = None, dry_run: bo
 
     # --- Merge, clean, and build IgBLAST databases ---
     log("[3/4] Building IgBLAST databases...")
-    segments = {
-        "V": ["IGH", "IGK", "IGL"],
-        "D": ["IGH"],       # Only heavy chain has D
-        "J": ["IGH", "IGK", "IGL"],
-    }
-    db_names = {
-        "V": "imgt_human_ig_v",
-        "D": "imgt_human_ig_d",
-        "J": "imgt_human_ig_j",
-    }
+    segments = LOCUS_SEGMENTS[locus]
+    db_names = LOCUS_DB_NAMES[locus]
     fasta_paths: dict[str, Path] = {}
 
     for segment, chains in segments.items():
@@ -279,6 +298,29 @@ def setup(imgtdb: str, output: str, imgt_release: str | None = None, dry_run: bo
         log(f"  copy: {src.name} → {dst.name}")
         if not dry_run and src.exists():
             shutil.copy2(src, dst)
+
+    # --- concat_gapped FASTA (required by MakeDb.py/Change-O) ---
+    # MakeDb.py prefers concat_gapped_*.fasta over concat_no_dup_*.fasta
+    # (see pipeline.py's annotate command builder). Without IMGT-numbered
+    # spacers, MakeDb fails every sequence ("Junction does not match...").
+    log("[4/4] Creating concat_gapped FASTA for MakeDb.py...")
+    gapped_concat_map = {
+        "V": imgt_root / "concat_gapped_V.fasta",
+        "D": imgt_root / "concat_gapped_D.fasta",
+        "J": imgt_root / "concat_gapped_J.fasta",
+    }
+    for segment, chains in segments.items():
+        dst = gapped_concat_map[segment]
+        log(f"  Merging {segment} gapped genes ({', '.join(chains)})...")
+        if not dry_run:
+            merged = merge_chain_fastas(effective_imgtdb, segment, chains, gapped=True)
+            if not merged.strip():
+                log(f"  WARNING: no gapped sequences for segment {segment} "
+                    f"(run fetch_imgt.py again — older fetches predate gapped support)")
+            else:
+                dst.write_text(merged)
+                n = merged.count(">")
+                log(f"  → {n} sequences written to {dst}")
 
     # --- ncbi_human_c_genes ---
     # Check if C-region DB already exists in conda igblast database/
@@ -322,8 +364,11 @@ def main() -> None:
                         "If omitted, reads from imgtdb/version.txt.")
     p.add_argument("--dry-run", action="store_true",
                    help="Print actions without executing")
+    p.add_argument("--locus", default="IG", choices=["IG", "TR"],
+                   help="Locus to build a database for: IG or TR (default: IG)")
     args = p.parse_args()
-    setup(args.imgtdb, args.output, imgt_release=args.imgt_release, dry_run=args.dry_run)
+    setup(args.imgtdb, args.output, imgt_release=args.imgt_release, dry_run=args.dry_run,
+          locus=args.locus)
 
 
 if __name__ == "__main__":

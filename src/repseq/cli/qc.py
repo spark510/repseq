@@ -47,6 +47,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--qcAsPercN", dest="qc_as_perc_n", default="FALSE", help="Boolean (TRUE/FALSE).")
     parser.add_argument("--qcMaxNonATGC", dest="qc_max_non_atgc", type=int, default=4)
     parser.add_argument(
+        "--qcLastPosNonATGC", dest="qc_last_pos_non_atgc", type=int, default=312,
+        help="Truncate obsv/germline to this position before counting non-ATGC "
+             "(R pipeline hardcodes 312 = end of IMGT V region).",
+    )
+    parser.add_argument(
         "--qcAsPercNonATGC", dest="qc_as_perc_non_atgc", default="FALSE", help="Boolean (TRUE/FALSE)."
     )
     parser.add_argument("--qcColNoneEmpty", dest="qc_col_none_empty", default="germline_alignment")
@@ -84,7 +89,7 @@ def _parse_last_pos_n(val: str | None) -> list[int] | None:
 def run_python_engine(args: argparse.Namespace) -> None:
     import pandas as pd
 
-    from repseq.qc import perform_qc, split_db
+    from repseq.qc import perform_qc, split_db, cell_level_qc
 
     do_qc = parse_bool(args.qc)
     do_sp = parse_bool(args.sp)
@@ -105,12 +110,35 @@ def run_python_engine(args: argparse.Namespace) -> None:
             last_pos_n=_parse_last_pos_n(args.qc_last_pos_n),
             as_perc_n=parse_bool(args.qc_as_perc_n),
             max_nonatgc=int(args.qc_max_non_atgc),
+            last_pos_nonatgc=args.qc_last_pos_non_atgc,
             as_perc_nonatgc=parse_bool(args.qc_as_perc_non_atgc),
             col_none_empty=_csv_to_list(args.qc_col_none_empty) or None,
             col_na=_csv_to_list(args.qc_col_na) or None,
             col_len_mod3=_csv_to_list(args.qc_col_len_mod3) or None,
             col_locus=args.qc_col_locus,
         )
+        # Cell-level QC (single-cell): runs after sequence QC on the passing
+        # records when a cell column is configured. Enforces the heavy/light
+        # count logic and removes αβ/γδ-mixed cells (TCR).
+        if args.qc_col_cell and args.qc_col_cell in db_pass.columns:
+            db_pass, db_cell_fail = cell_level_qc(
+                db_pass,
+                col_cell=args.qc_col_cell,
+                col_locus=(args.qc_col_locus or "locus"),
+                # umi_count, NOT consensus_count: consensus_count is PCR read
+                # depth, umi_count is the true molecule count, and they can
+                # rank a cell's competing contigs differently. annotate.py's
+                # cell QC uses umi_count; this standalone CLI defaulting to
+                # consensus_count would silently pick a different winning
+                # contig for the same input.
+                col_umi=(args.qc_col_umi or "umi_count"),
+                chain_type=args.qc_chain_type,
+                logic_num_hl=(args.qc_logic_num_hl or "1H_min1L"),
+            )
+            if len(db_cell_fail) > 0:
+                db_fail = pd.concat([db_fail, db_cell_fail], ignore_index=True)
+            log.info("Cell QC: %d pass, %d fail", len(db_pass), len(db_cell_fail))
+
         outdir = Path(args.qc_outdir)
         outdir.mkdir(parents=True, exist_ok=True)
         pass_path = outdir / f"{args.qc_outname}_qc-pass.tsv"
@@ -149,6 +177,8 @@ def run_python_engine(args: argparse.Namespace) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
+    logging.basicConfig(format="%(asctime)s %(levelname)-7s %(message)s",
+                        datefmt="%H:%M:%S", level=logging.INFO)
     args = parse_args(argv)
     run_python_engine(args)
 

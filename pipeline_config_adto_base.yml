@@ -1,0 +1,44 @@
+# Shared basis for every ADTO subject. Individual configs `extends:` this
+# and set only what actually differs -- run_id and samplesheet.
+#
+# Written as one file because it IS one basis: IMGT release, clone threshold,
+# segment limits and the preprocess protocol decide what the numbers mean, and
+# copying them into six files is how five of them end up current and the sixth
+# quietly runs on something else.
+run_type: bulk
+dataset_root: /home/scpark/repseq/output
+conda_env: repseq
+input_type: fastq
+igblast_dirname: igblast_db_202631-1
+imgt_release: IMGT_vquest_release202631-1
+species: Homo_sapiens
+locus: IG
+organism: human
+seqtype: Ig
+imgt_v: imgt_human_ig_v
+imgt_d: imgt_human_ig_d
+imgt_j: imgt_human_ig_j
+run_igblast: true
+annotate_c: false
+clone_threshold: '0.15'
+heavy_segment_limits: 19,312
+nproc: 4
+run_collapse: true
+run_tigger: true
+preprocess:
+  protocol: abseq
+  sample_workers: 3
+  primer_r1: /home/scpark/repseq/protocols/AbSeq/AbSeq_R1_Human_IG_Primers.fasta
+  primer_r2: /home/scpark/repseq/protocols/AbSeq/AbSeq_R2_TS.fasta
+  path_ic: /home/scpark/repseq/protocols/AbSeq/AbSeq_Human_IG_InternalCRegion.fasta
+  ref_v: /home/scpark/repseq/output/ref_germline/imgt_select/IMGT_vquest_release202631-1/Homo_sapiens/IG/concat_no_dup_V.fasta
+  mp_uidlen: 17
+  run_phix_removal: 'false'
+  phix_exists: 'false'
+  coord: illumina
+clone_report: true
+clone_report_mab_decision: /home/scpark/repseq/data/adto_bulk_bcr/mAb_decision_v2.tsv
+clone_report_formats: png,svg
+clone_report_scopes: characterized,all_mab
+clone_report_circos_split: tissue
+clone_report_copy_table: true

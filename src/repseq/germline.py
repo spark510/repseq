@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from repseq.utils import safe_int
+from repseq.utils import safe_int, write_or_remove_output
 
 # V alleles requested by the input but absent from the reference, counted so
 # the caller can say why rows failed instead of dropping them quietly.
@@ -43,8 +43,23 @@ def _first_allele(call: str | None) -> str | None:
 # ---------------------------------------------------------------------------
 
 def read_germline_fastas(paths: list[str | Path]) -> dict[str, str]:
-    """Read one or more FASTA files/directories into ``{allele: sequence}``."""
+    """Read one or more FASTA files/directories into ``{allele: sequence}``.
+
+    Raises:
+        ValueError: the same allele name maps to two different sequences
+            across the inputs. Silently keeping "whichever file was read
+            last" is a reference-integrity error, not a warning-worthy one --
+            it would use the wrong germline for every record calling that
+            allele, with nothing in the output to show it happened.
+    """
     refs: dict[str, str] = {}
+    conflicts: dict[str, tuple[str, str]] = {}
+
+    def _add(name: str, seq: str) -> None:
+        if name in refs and refs[name] != seq:
+            conflicts[name] = (refs[name], seq)
+        refs[name] = seq
+
     for p in paths:
         p = Path(p)
         files = sorted(p.glob("*.fasta")) if p.is_dir() else [p]
@@ -58,13 +73,22 @@ def read_germline_fastas(paths: list[str | Path]) -> dict[str, str]:
                 line = line.strip()
                 if line.startswith(">"):
                     if name is not None:
-                        refs[name] = "".join(seq_parts)
+                        _add(name, "".join(seq_parts))
                     name = _parse_ref_header(line[1:])
                     seq_parts = []
                 elif name is not None:
                     seq_parts.append(line)
             if name is not None:
-                refs[name] = "".join(seq_parts)
+                _add(name, "".join(seq_parts))
+
+    if conflicts:
+        names = sorted(conflicts)
+        raise ValueError(
+            f"read_germline_fastas: {len(conflicts)} allele name(s) map to "
+            f"different sequences across {paths}: {names[:5]}"
+            f"{' (+more)' if len(names) > 5 else ''}. The same allele name "
+            f"must mean the same sequence everywhere it appears."
+        )
     return refs
 
 
@@ -461,15 +485,6 @@ def build_clonal_germline(
     return germlines, genes
 
 
-def _consensus_call(counts) -> str | None:
-    """Most frequent non-null allele in a Counter (ties broken alphabetically)."""
-    items = [(k, v) for k, v in counts.items() if k]
-    if not items:
-        return None
-    best = max(v for _, v in items)
-    return sorted(k for k, v in items if v == best)[0]
-
-
 # ---------------------------------------------------------------------------
 # High-level: process a whole DB file
 # ---------------------------------------------------------------------------
@@ -495,6 +510,13 @@ def create_germlines(
     """Read an AIRR TSV, reconstruct germlines, write pass/fail output.
 
     Returns ``{pass: path, fail: path}`` of output files.
+
+    Raises:
+        ValueError: ``cloned=True`` but ``clone_field`` is not in the input.
+            This used to fall through to per-record reconstruction with no
+            warning -- the output still looked like a normal pass file, so a
+            caller who asked for clonal germlines had no way to tell they
+            got individual-sequence ones instead.
     """
     _reset_missing_alleles()
     db_path = Path(db_path)
@@ -505,6 +527,14 @@ def create_germlines(
     df = pd.read_csv(db_path, sep="\t")
     total = len(df)
     log.info("CreateGermlines: %d records from %s", total, db_path.name)
+
+    if cloned and clone_field not in df.columns:
+        raise ValueError(
+            f"create_germlines: cloned=True but clone_field={clone_field!r} "
+            f"is not in {db_path.name} (have: {list(df.columns[:12])}). "
+            f"Pass cloned=False to explicitly request per-record "
+            f"reconstruction instead of relying on this to fall back to it."
+        )
 
     # Prepare output columns
     germ_col_map = {}
@@ -599,11 +629,11 @@ def create_germlines(
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = out_name or db_path.stem
 
-    result: dict[str, str | None] = {"pass": None, "fail": None}
-    if len(pass_df) > 0:
-        p = out_dir / f"{stem}_germ-pass.tsv"
-        pass_df.to_csv(p, sep="\t", index=False)
-        result["pass"] = str(p)
+    # write_or_remove_output for both: a rerun with zero pass (or fail) rows
+    # must not leave the PREVIOUS run's file in place at this same
+    # deterministic path, which a downstream fixed-path/glob read would
+    # otherwise mistake for this run's result.
+    pass_path = write_or_remove_output(pass_df, out_dir / f"{stem}_germ-pass.tsv")
 
     fail_path = out_dir / f"{stem}_germ-fail.tsv"
     if len(fail_df) > 0:
@@ -615,12 +645,9 @@ def create_germlines(
                 if _first_allele(v) in missing else "germline_reconstruction_failed"
                 for v in fail_df[v_field]
             ]
-        fail_df.to_csv(fail_path, sep="\t", index=False)
-        result["fail"] = str(fail_path)
-    elif fail_path.exists():
-        # A stale fail table from an earlier run reads as if this run had failed
-        # those rows. It cost real time once already.
-        fail_path.unlink()
+    fail_path_out = write_or_remove_output(fail_df if len(fail_df) > 0 else None, fail_path)
+
+    result: dict[str, str | None] = {"pass": pass_path, "fail": fail_path_out}
 
     log.info("CreateGermlines done: %d pass, %d fail", len(pass_df), len(fail_df))
     if _MISSING_V_ALLELES:

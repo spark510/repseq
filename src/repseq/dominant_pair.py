@@ -115,6 +115,7 @@ def dominant_pair_qc(
     recurrence_min_cells: int = DEFAULT_RECURRENCE_CELLS,
     drop_doublets: bool = False,
     require_light: bool = True,
+    skip_cell_qc: bool = False,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Pick each cell's representative receptor by UMI dominance.
 
@@ -138,6 +139,9 @@ def dominant_pair_qc(
             combined with GEX evidence (Scrublet, nGenes) before removing cells.
         require_light: fail cells with no light chain. Set ``False`` to keep
             orphan heavy chains.
+        skip_cell_qc: return every row unfiltered instead of raising when
+            ``col_cell``/``col_locus`` are missing. Off by default -- see
+            :func:`repseq.qc.cell_level_qc`'s identical parameter.
 
     Returns:
         ``(pass_df, fail_df, cell_stats)``.
@@ -147,12 +151,24 @@ def dominant_pair_qc(
         everything not chosen (secondary chains, non-productive contigs, cells
         that failed) with a ``dp_reason`` column. ``cell_stats`` is one row per
         cell, indexed by cell id -- the table to plot before fixing thresholds.
+
+    Raises:
+        ValueError: ``col_cell``/``col_locus`` missing and ``skip_cell_qc`` is
+            False; or no usable UMI/count column exists (unconditional --
+            UMI dominance is this function's entire method, not an optional
+            refinement, so there is no meaningful way to "skip" it).
     """
     for col in (col_cell, col_locus):
         if col not in df.columns:
+            if not skip_cell_qc:
+                raise ValueError(
+                    f"dominant_pair_qc: column {col!r} not found (have: "
+                    f"{list(df.columns[:12])}). Pass skip_cell_qc=True to "
+                    f"return all rows unfiltered instead of raising."
+                )
             log.warning(
-                "dominant_pair_qc skipped: column %r not found (have: %s); "
-                "all %d rows returned unchanged.",
+                "dominant_pair_qc skipped (skip_cell_qc=True): column %r not "
+                "found (have: %s); all %d rows returned unchanged.",
                 col, ", ".join(map(str, df.columns[:12])), len(df),
             )
             empty = df.iloc[0:0]
@@ -160,6 +176,15 @@ def dominant_pair_qc(
 
     heavy_loci, light_loci = _chain_sets(chain_type)
     work = df.copy()
+    # Every bookkeeping structure below stores index LABELS -- pass_indices,
+    # fail_records, and the closing `work.index.difference(...)` sweep -- and
+    # `.loc[label]` returns EVERY row sharing that label. A duplicated index
+    # (which any pd.concat without ignore_index=True produces) therefore
+    # duplicated rows into pass_df and made the input and output counts stop
+    # reconciling. The caller's labels carry no meaning here, so replace them
+    # and put the originals back at the end.
+    original_index = work.index
+    work.index = pd.RangeIndex(len(work))
     locus_u = work[col_locus].astype(str).str.upper()
     work["_is_heavy"] = locus_u.isin(heavy_loci)
     work["_is_light"] = locus_u.isin(light_loci)
@@ -167,12 +192,15 @@ def dominant_pair_qc(
     umi_vals, umi_src = resolve_umi_counts(work, col_umi)
     work["_umi"] = umi_vals
     if umi_src is None:
-        # Dominance is the whole method; without counts it degrades to "first
-        # row wins", which would silently produce confident-looking nonsense.
-        log.warning(
-            "dominant_pair_qc: no usable UMI column (looked for %s). Dominance "
-            "ranking is meaningless without it -- every ratio will be 0/0.",
-            ", ".join(dict.fromkeys([col_umi, *UMI_COUNT_COLUMNS])),
+        # Dominance is the whole method -- not a refinement to fall back
+        # from. Without counts every ratio is 0/0 and "the dominant contig"
+        # degrades to "whichever row came first in the file".
+        raise ValueError(
+            "dominant_pair_qc: no usable UMI/count column (looked for "
+            f"{', '.join(dict.fromkeys([col_umi, *UMI_COUNT_COLUMNS]))}). "
+            "UMI dominance ranking is this function's method, not an "
+            "optional input -- without it there is no principled way to "
+            "choose a cell's representative chain."
         )
 
     work["_productive"] = _bool_column(work, col_productive)
@@ -277,9 +305,21 @@ def dominant_pair_qc(
             for ix in cell_rows:
                 fail_records.append((ix, call))
 
+    # Pass 1 only sees cells with at least one usable contig, and pass 2 walks
+    # that same dict -- so a cell whose contigs are ALL non-productive, low
+    # confidence or off-locus was reaching neither pass_df nor fail_df nor
+    # cell_stats, silently vanishing against this module's own contract that
+    # every input row comes back somewhere. Fail them explicitly.
+    seen = set(pass_indices) | {ix for ix, _ in fail_records}
+    for ix in work.index.difference(pd.Index(list(seen))):
+        fail_records.append((ix, "no_usable_contig"))
+
     helper_cols = ["_is_heavy", "_is_light", "_umi", "_productive", "_high_conf", "_usable"]
     pass_df = work.loc[pass_indices].drop(columns=helper_cols)
     fail_df = work.loc[[ix for ix, _ in fail_records]].drop(columns=helper_cols)
+    # Hand the caller's own labels back.
+    pass_df.index = original_index[pass_df.index]
+    fail_df.index = original_index[fail_df.index]
     if fail_records:
         fail_df = fail_df.assign(dp_reason=[reason for _, reason in fail_records])
     else:

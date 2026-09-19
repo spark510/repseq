@@ -11,108 +11,182 @@ Replicates presto-abseq.sh pipeline:
 from __future__ import annotations
 
 import argparse
-import contextlib
-import csv
-import os
-import shutil
-import subprocess
-from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from typing import Iterable, List, Optional, Tuple
+from typing import Iterable, List, Optional
 
+from repseq.cli._bulk_common import (
+    clear_sample_outdir,
+    escapes_run_dir,
+    ensure_single_dir,
+    fastq_to_fasta,
+    read_sample_list,
+    run_cmd,
+    validate_sample_id,
+    working_dir,
+    write_sample_list_from_samplesheet,
+)
 from repseq.utils import parse_bool
 
+from repseq.cli.annotate import (
+    _file_content_hash,
+    fingerprint_diff,
+    fingerprint_hash,
+    read_fingerprint,
+    write_fingerprint,
+)
 
-def run_cmd(cmd: List[str], log_path: Path) -> None:
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    with log_path.open("a") as log_fh:
-        subprocess.run(cmd, check=True, stdout=log_fh, stderr=subprocess.STDOUT)
+PRESTO_FINGERPRINT_SUFFIX = "_presto-params.json"
+
+# nproc and sample_workers only change how fast the run goes, top_dir/samplesheet
+# only where it reads its list from -- none of them change a single output base.
+PRESTO_FINGERPRINT_IGNORE = {
+    "skip_existing", "allow_external_output", "nproc", "sample_workers",
+    "top_dir", "samplesheet", "project_id",
+}
+# Arguments whose VALUE is a file the run reads. Recorded by content, not by
+# path: a primer FASTA edited in place, or an IMGT V reference rebuilt at the
+# same path by scripts/setup_igblast.py, changes MaskPrimers and AssemblePairs
+# output while the path string stays identical -- and the cache would hand
+# back the old result forever.
+PRESTO_FINGERPRINT_FILE_ARGS = (
+    "primer_r1", "primer_r2", "path_ic", "ref_v", "ref_phix",
+    "script_phix_removal", "script_fastq2fasta",
+)
+# Arguments parse_bool()ed before use, so "true"/"TRUE"/"True" mean the same
+# thing. Fingerprinted raw, they are three different strings and a cosmetic
+# YAML edit forces a recompute -- which on a shared, archived copy is not
+# wasted compute but the _escapes_run_dir refusal, i.e. an unrunnable run.
+PRESTO_FINGERPRINT_BOOL_ARGS = (
+    "run_presto", "run_phix_removal", "phix_exists", "cs_keep",
+)
+# Only these two files decide what pRESTO does; the rest of the repo does not.
+_PRESTO_CODE_FILES = ("bulk_abseq.py", "_bulk_common.py")
 
 
-@contextlib.contextmanager
-def working_dir(path: Path):
-    orig = Path.cwd()
-    os.chdir(path)
-    try:
-        yield
-    finally:
-        os.chdir(orig)
+def _presto_code_version() -> str:
+    """Content hash of the pRESTO driver, not the repo's git revision.
+
+    _code_version() is the HEAD sha plus a "-dirty" flag, which is wrong here
+    in both directions. Any unrelated commit changes it, invalidating every
+    fingerprint at once -- and for a run whose data/presto is a symlink to an
+    archived copy, "recompute" is then refused outright, so committing would
+    leave that run unable to preprocess at all. Meanwhile "<sha>-dirty" is a
+    constant across different dirty trees, so editing this module's hardcoded
+    pipeline parameters (fs_qual, bc_mincount, ap_maxerr, cs_miss ...) -- which
+    are in neither argv nor the sha -- changed the output and not the
+    fingerprint.
+
+    Hashing the two files that actually drive pRESTO gets both cases right.
+    """
+    here = Path(__file__).resolve().parent
+    parts = []
+    for name in _PRESTO_CODE_FILES:
+        parts.append(f"{name}:{_file_content_hash(here / name)}")
+    return " ".join(parts)
 
 
-def read_sample_list(path: Path) -> List[Tuple[str, Path, str, str]]:
-    samples: List[Tuple[str, Path, str, str]] = []
-    with path.open() as handle:
-        reader = csv.reader(handle)
-        for row in reader:
-            if not row:
+def presto_fingerprint(args, r1: Path, r2: Path) -> dict:
+    """Parameters that determine a sample's pRESTO output."""
+    vals = vars(args)
+    phix_on = parse_bool(vals.get("run_phix_removal", "FALSE")) or parse_bool(
+        vals.get("phix_exists", "FALSE"))
+    params = {}
+    for k, v in sorted(vals.items()):
+        if k in PRESTO_FINGERPRINT_IGNORE:
+            continue
+        if k in PRESTO_FINGERPRINT_BOOL_ARGS:
+            params[k] = str(parse_bool(v))
+            continue
+        if k in PRESTO_FINGERPRINT_FILE_ARGS:
+            # A phix-only input cannot affect output while phix removal is
+            # off, and recording it then turns an irrelevant config edit into
+            # a recompute.
+            if k in ("ref_phix", "script_phix_removal") and not phix_on:
+                params[k] = None
                 continue
-            sample_id, directory, r1, r2 = row[:4]
-            samples.append((sample_id, Path(directory), r1, r2))
-    return samples
-
-
-def ensure_single_dir(paths: List[Path], sample_id: str) -> Path:
-    dirs = {p.parent for p in paths}
-    if len(dirs) != 1:
-        raise ValueError(f"Sample {sample_id} spans multiple directories: {dirs}")
-    return next(iter(dirs))
-
-
-def write_sample_list_from_samplesheet(samplesheet: Path, out_path: Path) -> None:
-    """Generate sample_list_<proj>.csv from a CSV/TSV samplesheet."""
-    with samplesheet.open() as handle:
-        sample = handle.read(1024)
-        delimiter = "\t" if "\t" in sample else ","
-        handle.seek(0)
-        reader = csv.DictReader(handle, delimiter=delimiter)
-        rows = [row for row in reader if any(row.values())]
-    required = {"sample_id", "filename_R1", "filename_R2"}
-    missing = required - set(reader.fieldnames or [])
-    if missing:
-        raise ValueError(f"Missing required columns in samplesheet: {', '.join(sorted(missing))}")
-    grouped = defaultdict(list)
-    for row in rows:
-        grouped[row["sample_id"]].append(row)
-
-    with out_path.open("w", newline="") as handle:
-        writer = csv.writer(handle)
-        for sample_id, sample_rows in grouped.items():
-            r1_paths = [Path(r["filename_R1"]) for r in sample_rows]
-            r2_paths = [Path(r["filename_R2"]) for r in sample_rows]
-            dir_path = ensure_single_dir(r1_paths + r2_paths, sample_id)
-            r1_joined = ",".join(p.name for p in r1_paths)
-            r2_joined = ",".join(p.name for p in r2_paths)
-            writer.writerow([sample_id, str(dir_path), r1_joined, r2_joined])
-
-
-def fastq_to_fasta(fastq_path: Path, log_path: Path, script: Optional[Path] = None) -> None:
-    """Convert FASTQ to FASTA. Handles both .fastq and .fastq.gz.
-    Falls back to built-in implementation if the external script fails."""
-    import gzip
-
-    if script and script.exists():
+            params[k] = str(v) if v is not None else None
+            # Existence matters on its own: align_cregion is switched by
+            # path_ic.exists(), which adds a whole MaskPrimers step and
+            # changes CollapseSeq's --uf key. The path string alone cannot
+            # tell a present internal-C FASTA from a deleted one.
+            # expanduser(): main() resolves these with .expanduser(), so
+            # hashing the raw string made a "~" path hash as None -- which
+            # looks exactly like "no such file" and silently restored the
+            # path-only behaviour this branch exists to remove.
+            hashed = _file_content_hash(Path(v).expanduser()) if v is not None else None
+            params[f"_{k}_hash"] = hashed
+            params[f"_{k}_present"] = str(hashed is not None)
+            continue
+        params[k] = None if v is None else str(v)
+    # Reads are large, so hash them: two FASTQs of equal byte length are
+    # otherwise indistinguishable here, and a resequenced sample delivered
+    # under the same filename would reuse the old result forever.
+    # Identity by CONTENT, not by path. With phix removal on, the presto
+    # input lives at <top_dir>/<project_id>/data/phix/..., so hashing the path
+    # string smuggled project_id back into the fingerprint through the back
+    # door -- the very thing PRESTO_FINGERPRINT_IGNORE excludes at the front,
+    # and the reason two runs sharing one archived copy could never get a
+    # cache hit. Every such miss on a shared copy is a refusal, not a
+    # recompute. The basename is kept because it names the sample, which is
+    # part of what the output is; the directory is not.
+    for tag, path in (("r1", r1), ("r2", r2)):
+        params[f"_{tag}_name"] = path.name
         try:
-            run_cmd([str(script), str(fastq_path)], log_path)
-            return
-        except subprocess.CalledProcessError:
-            with log_path.open("a") as fh:
-                fh.write(f"  fastq2fasta script failed; using built-in converter.\n")
+            params[f"_{tag}_size"] = str(path.stat().st_size)
+        except OSError:
+            params[f"_{tag}_size"] = None
+        params[f"_{tag}_hash"] = _file_content_hash(path)
+    params["_presto_code"] = _presto_code_version()
+    return params
 
-    fasta_path = fastq_path.with_name(
-        fastq_path.name.replace(".fastq.gz", ".fasta").replace(".fastq", ".fasta")
-    )
-    opener = gzip.open if str(fastq_path).endswith(".gz") else open
-    with opener(fastq_path, "rt") as fq, fasta_path.open("w") as fa:
-        while True:
-            header = fq.readline()
-            if not header:
-                break
-            seq = fq.readline()
-            fq.readline()   # +
-            fq.readline()   # qual
-            fa.write(">" + header[1:])
-            fa.write(seq)
+
+# Told apart from a real mismatch: "no fingerprint" is unknowable, while a
+# mismatch is known-wrong. They deserve different answers when the output is
+# not ours to regenerate -- see process_one_sample.
+NO_FINGERPRINT = ("no parameter fingerprint recorded -- cannot prove the "
+                  "existing output matches the current settings")
+
+
+def _presto_reuse_verdict(args, sample_id, outdir: Path, fp_path: Path,
+                          r1: Path, r2: Path) -> str | None:
+    """None if the existing output is reusable, else why it is not.
+
+    project_id is excluded from the fingerprint on purpose. A run dir whose
+    data/presto is a symlink to another run's copy is the normal way these
+    subjects share preprocessing, and keying on the run that happened to write
+    it first would make every such reuse a cache miss -- which is exactly the
+    miss that deletes the shared copy.
+    """
+    required = [
+        outdir / f"{sample_id}-final_collapse-unique_atleast-2.fasta",
+        outdir / f"{sample_id}-final_collapse-unique_atleast-2.fastq.gz",
+        outdir / f"{sample_id}-final_collapse-unique.fasta",
+        outdir / f"{sample_id}-final_total.fastq.gz",
+    ]
+    missing = [p.name for p in required if not p.exists()]
+    if missing:
+        return f"missing output ({', '.join(missing[:3])})"
+
+    have = read_fingerprint(fp_path)
+    if have is None:
+        return NO_FINGERPRINT
+    want = presto_fingerprint(args, r1, r2)
+    if have.get("hash") != fingerprint_hash(want):
+        changed = fingerprint_diff(have.get("params", {}), want)
+        return "parameters changed: " + "; ".join(changed[:6])
+    return None
+
+# Re-exported for backward compatibility: bulk_dual_primer.py / bulk_no_umi.py
+# historically imported these generic helpers from this module. They now
+# live in _bulk_common.py (the shared home for anything not specific to the
+# AbSeq protocol), imported above and re-exported here unchanged.
+__all__ = [
+    "ensure_single_dir", "fastq_to_fasta", "read_sample_list", "run_cmd",
+    "working_dir", "write_sample_list_from_samplesheet", "run_presto_abseq",
+    "parse_args", "main",
+]
 
 
 def run_presto_abseq(
@@ -130,6 +204,7 @@ def run_presto_abseq(
     # Pipeline parameters (presto-abseq.sh defaults)
     fs_qual: int = 20,
     mp_uidlen: int = 17,
+    mp_r1_start: int = 0,
     mp_r1_maxerr: float = 0.2,
     mp_r2_maxerr: float = 0.5,
     cregion_maxlen: int = 100,
@@ -176,7 +251,7 @@ def run_presto_abseq(
         run_cmd([
             "MaskPrimers.py", "score",
             "-s", f"{N}-R1_quality-pass.fastq.gz", "-p", str(primer_r1),
-            "--mode", "cut", "--start", "0", "--maxerror", str(mp_r1_maxerr),
+            "--mode", "cut", "--start", str(mp_r1_start), "--maxerror", str(mp_r1_maxerr),
             "--nproc", str(nproc),
             "--log", str(logdir / "primers-1.log"), "--outname", f"{N}-R1", "--outdir", ".",
         ], log_path)
@@ -354,9 +429,178 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     p.add_argument("-M", "--coord", default="illumina")
     p.add_argument("-N", "--cs-keep", default="false",
                    help="Kept for CLI compatibility; pipeline uses CS_KEEP=true (--keepmiss).")
+    p.add_argument("--mp-uidlen", type=int, default=17,
+                   help="UMI length preceding the Read 2 primer (AbSeq default 17). "
+                        "Set to match the actual protocol's UMI length (e.g. 8 for "
+                        "Vollmers2013) -- MaskPrimers reads the barcode from this many "
+                        "bases before --start on Read 2.")
     p.add_argument("--samplesheet", default=None,
                    help="CSV/TSV samplesheet; generates sample_list_<proj>.csv automatically.")
+    p.add_argument("--skip-existing", default="FALSE",
+                   help="Reuse a sample's existing pRESTO output when its inputs and "
+                        "parameters are unchanged (default FALSE: always recompute). "
+                        "Preprocess DELETES the sample's output folder before it runs, "
+                        "so without this a re-run destroys the previous result before "
+                        "producing anything -- and when data/presto is a symlink to an "
+                        "archived copy, it destroys the archive.")
+    p.add_argument("--allow-external-output", default="FALSE",
+                   help="Permit deleting a sample's pRESTO output when it resolves "
+                        "outside this run's own directory -- i.e. when data/presto is "
+                        "a symlink to another run's (often archived) copy. Off by "
+                        "default: that deletion removes the copy for every run sharing "
+                        "it, and the symlink makes it look local.")
+    p.add_argument("--sample-workers", type=int, default=1,
+                   help="Samples to preprocess concurrently (default 1: sequential, the "
+                        "original behavior). Each worker still runs every presto tool at "
+                        "--nproc, so total cores in flight is roughly "
+                        "sample_workers * nproc -- size both together against what's "
+                        "actually free, not just nproc alone.")
     return p.parse_args(argv)
+
+
+def _append_log(path_log: Path, text: str) -> None:
+    # No lock: POSIX O_APPEND writes below PIPE_BUF (4096 bytes) are atomic,
+    # and every write here is a handful of short lines, so concurrent samples
+    # (--sample-workers > 1, separate processes) can't tear a line in half.
+    # This file is a human-readable trace only; nothing downstream parses it.
+    with path_log.open("a") as fh:
+        fh.write(text)
+
+
+def process_one_sample(
+    idx: int,
+    sample_id: str,
+    path_raw: Path,
+    fn_r1: str,
+    fn_r2: str,
+    *,
+    path_log: Path,
+    path_aux: Path,
+    path_output_pr: Path,
+    path_output_pa: Path,
+    path_run_root: Path,
+    run_phix: bool,
+    phix_exists: bool,
+    run_presto: bool,
+    primer_r1: Path,
+    primer_r2: Path,
+    path_ic: Path,
+    ref_v: Path,
+    script_q2a: Optional[Path],
+    args: argparse.Namespace,
+) -> None:
+    """One sample's phix-removal + presto-abseq + fastq2fasta, start to finish.
+
+    Module-level (not a closure) and takes every path/flag explicitly so it
+    can be pickled and sent to a worker *process* -- run_presto_abseq does
+    ``os.chdir`` for the duration of a sample (see working_dir() in
+    _bulk_common.py), which is process-global state. Threads would race on
+    it and silently run one sample's presto commands inside another
+    sample's output directory; separate processes each have their own cwd.
+    """
+    sample_id = validate_sample_id(sample_id)
+    raw_1 = path_raw / fn_r1
+    raw_2 = path_raw / fn_r2
+    _append_log(path_log, f"IDX: {idx}; CUR_ID: {sample_id}\n - R1: {raw_1}\n - R2: {raw_2}\n")
+
+    # Phix removal (optional)
+    if run_phix:
+        _append_log(path_log, "- phix removal\n")
+        log_pr = path_aux / f"log_PR_{idx}_{sample_id}_{datetime.now():%m%d%Y_%H%M%S}.log"
+        cmd_base = [
+            str(args.script_phix_removal),
+            "-r", str(Path(args.ref_phix).expanduser().resolve()),
+            "-o", str(path_output_pr),
+            "-p", str(args.nproc),
+        ]
+        run_cmd([*cmd_base, "-s", str(raw_1), "-n", f"{sample_id}_R1"], log_pr)
+        run_cmd([*cmd_base, "-s", str(raw_2), "-n", f"{sample_id}_R2"], log_pr)
+        input_abseq_1 = path_output_pr / f"{sample_id}_R1_nophix_selected.fastq"
+        input_abseq_2 = path_output_pr / f"{sample_id}_R2_nophix_selected.fastq"
+    else:
+        if phix_exists:
+            input_abseq_1 = path_output_pr / f"{sample_id}_R1_nophix_selected.fastq"
+            input_abseq_2 = path_output_pr / f"{sample_id}_R2_nophix_selected.fastq"
+        else:
+            input_abseq_1 = raw_1
+            input_abseq_2 = raw_2
+
+    # pRESTO AbSeq pipeline
+    if run_presto:
+        _append_log(path_log, "- presto-abseq pipeline\n")
+        log_pa = path_aux / f"log_PA_{idx}_{sample_id}_{datetime.now():%m%d%Y_%H%M%S}.log"
+        path_output_pa_id = path_output_pa / sample_id
+        fp_path = path_output_pa_id / f"{sample_id}{PRESTO_FINGERPRINT_SUFFIX}"
+        allow_external = parse_bool(getattr(args, "allow_external_output", "FALSE"))
+        if parse_bool(getattr(args, "skip_existing", "FALSE")):
+            verdict = _presto_reuse_verdict(
+                args, sample_id, path_output_pa_id, fp_path,
+                input_abseq_1, input_abseq_2,
+            )
+            if verdict is None:
+                _append_log(path_log, f"    SKIP {sample_id}: reusing existing presto output\n")
+                return
+            if (verdict is NO_FINGERPRINT and not allow_external
+                    and escapes_run_dir(path_output_pa_id, path_run_root) is not None):
+                # An archive written before fingerprints existed has complete
+                # output and no fingerprint. Recomputing it is refused (it is
+                # not ours to delete), so refusing to reuse it as well would
+                # leave the run with nothing it can do -- every existing
+                # shared copy unusable and unrecomputable at once. "Cannot
+                # prove it matches" is not "known to differ": reuse it and say
+                # so on every run. A real MISMATCH still refuses below, since
+                # that one IS known to differ.
+                msg = (f"    REUSING {sample_id} unverified: {verdict}, and it "
+                       f"lives outside this run so it cannot be regenerated here\n")
+                _append_log(path_log, msg)
+                print(f"warning: reusing {sample_id}'s preprocessing output without "
+                      f"verifying it -- no fingerprint, and it is outside this run "
+                      f"({path_output_pa_id.resolve()}). Pass --allow-external-output "
+                      f"TRUE to regenerate it instead.")
+                return
+            _append_log(path_log, f"    Recomputing {sample_id}: {verdict}\n")
+
+        # Destructive, and deliberately the last thing before the run: the
+        # sample's whole folder goes, so a partial previous attempt cannot be
+        # mistaken for a complete one. Everything that could decide against
+        # recomputing has to happen above this line. Shared with the other
+        # protocols so the guard cannot be present in one driver and missing
+        # in the next.
+        clear_sample_outdir(
+            path_output_pa_id, path_run_root, path_output_pa, sample_id,
+            lambda line: _append_log(path_log, line),
+            allow_external=allow_external,
+        )
+
+        run_presto_abseq(
+            sample_id=sample_id,
+            r1=input_abseq_1,
+            r2=input_abseq_2,
+            primer_r1=primer_r1,
+            primer_r2=primer_r2,
+            path_ic=path_ic,
+            ref_v=ref_v,
+            outdir=path_output_pa_id,
+            coord=args.coord,
+            nproc=args.nproc,
+            log_path=log_pa,
+            cs_keep=parse_bool(args.cs_keep),
+            mp_uidlen=args.mp_uidlen,
+        )
+
+        # Convert FASTQ to FASTA
+        _append_log(path_log, "    Converting output fastq to fasta\n")
+        for fastq_name in (
+            f"{sample_id}-final_collapse-unique_atleast-2.fastq.gz",
+            f"{sample_id}-final_collapse-unique.fastq.gz",
+        ):
+            fastq_to_fasta(path_output_pa_id / fastq_name, log_pa, script=script_q2a)
+
+        # Written last, so it only ever describes a run that finished. An
+        # interrupted sample leaves no fingerprint and is recomputed.
+        write_fingerprint(
+            fp_path, presto_fingerprint(args, input_abseq_1, input_abseq_2)
+        )
 
 
 def main(argv: Iterable[str] | None = None) -> None:
@@ -410,74 +654,42 @@ def main(argv: Iterable[str] | None = None) -> None:
     path_ic = Path(args.path_ic).expanduser().resolve()
     ref_v = Path(args.ref_v).expanduser().resolve()
 
-    for idx, (sample_id, path_raw, fn_r1, fn_r2) in enumerate(samples, start=1):
-        raw_1 = path_raw / fn_r1
-        raw_2 = path_raw / fn_r2
-        with path_log.open("a") as fh:
-            fh.write(f"IDX: {idx}; CUR_ID: {sample_id}\n")
-            fh.write(f" - R1: {raw_1}\n")
-            fh.write(f" - R2: {raw_2}\n")
+    common_kwargs = dict(
+        path_log=path_log,
+        path_aux=path_aux,
+        path_output_pr=path_output_pr,
+        path_output_pa=path_output_pa,
+        path_run_root=path_proj,
+        run_phix=run_phix,
+        phix_exists=phix_exists,
+        run_presto=run_presto,
+        primer_r1=primer_r1,
+        primer_r2=primer_r2,
+        path_ic=path_ic,
+        ref_v=ref_v,
+        script_q2a=script_q2a,
+        args=args,
+    )
 
-        # Phix removal (optional)
-        if run_phix:
-            with path_log.open("a") as fh:
-                fh.write("- phix removal\n")
-            log_pr = path_aux / f"log_PR_{idx}_{sample_id}_{datetime.now():%m%d%Y_%H%M%S}.log"
-            cmd_base = [
-                str(args.script_phix_removal),
-                "-r", str(Path(args.ref_phix).expanduser().resolve()),
-                "-o", str(path_output_pr),
-                "-p", str(args.nproc),
+    jobs = list(enumerate(samples, start=1))
+    if args.sample_workers <= 1:
+        for idx, (sample_id, path_raw, fn_r1, fn_r2) in jobs:
+            process_one_sample(idx, sample_id, path_raw, fn_r1, fn_r2, **common_kwargs)
+    else:
+        # Separate *processes*, not threads: run_presto_abseq os.chdir()s for
+        # the duration of a sample (working_dir() in _bulk_common.py), which
+        # is process-global. Threads would race on it and silently run one
+        # sample's presto commands inside another sample's output directory.
+        with ProcessPoolExecutor(max_workers=args.sample_workers) as pool:
+            futures = [
+                pool.submit(process_one_sample, idx, sample_id, path_raw, fn_r1, fn_r2,
+                            **common_kwargs)
+                for idx, (sample_id, path_raw, fn_r1, fn_r2) in jobs
             ]
-            run_cmd([*cmd_base, "-s", str(raw_1), "-n", f"{sample_id}_R1"], log_pr)
-            run_cmd([*cmd_base, "-s", str(raw_2), "-n", f"{sample_id}_R2"], log_pr)
-            input_abseq_1 = path_output_pr / f"{sample_id}_R1_nophix_selected.fastq"
-            input_abseq_2 = path_output_pr / f"{sample_id}_R2_nophix_selected.fastq"
-        else:
-            if phix_exists:
-                input_abseq_1 = path_output_pr / f"{sample_id}_R1_nophix_selected.fastq"
-                input_abseq_2 = path_output_pr / f"{sample_id}_R2_nophix_selected.fastq"
-            else:
-                input_abseq_1 = raw_1
-                input_abseq_2 = raw_2
+            for fut in futures:
+                fut.result()  # surface the first exception instead of swallowing it
 
-        # pRESTO AbSeq pipeline
-        if run_presto:
-            with path_log.open("a") as fh:
-                fh.write("- presto-abseq pipeline\n")
-            log_pa = path_aux / f"log_PA_{idx}_{sample_id}_{datetime.now():%m%d%Y_%H%M%S}.log"
-            path_output_pa_id = path_output_pa / sample_id
-            if path_output_pa_id.exists():
-                with path_log.open("a") as fh:
-                    fh.write(f"    Removed pre-existing folder for {sample_id}\n")
-                shutil.rmtree(path_output_pa_id, ignore_errors=True)
-
-            run_presto_abseq(
-                sample_id=sample_id,
-                r1=input_abseq_1,
-                r2=input_abseq_2,
-                primer_r1=primer_r1,
-                primer_r2=primer_r2,
-                path_ic=path_ic,
-                ref_v=ref_v,
-                outdir=path_output_pa_id,
-                coord=args.coord,
-                nproc=args.nproc,
-                log_path=log_pa,
-                cs_keep=parse_bool(args.cs_keep),
-            )
-
-            # Convert FASTQ to FASTA
-            with path_log.open("a") as fh:
-                fh.write("    Converting output fastq to fasta\n")
-            for fastq_name in (
-                f"{sample_id}-final_collapse-unique_atleast-2.fastq.gz",
-                f"{sample_id}-final_collapse-unique.fastq.gz",
-            ):
-                fastq_to_fasta(path_output_pa_id / fastq_name, log_pa, script=script_q2a)
-
-    with path_log.open("a") as fh:
-        fh.write("Finished\n")
+    _append_log(path_log, "Finished\n")
 
 
 if __name__ == "__main__":

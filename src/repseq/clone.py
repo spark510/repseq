@@ -377,7 +377,11 @@ def _mmseqs_cluster_labels(seqs: List[str], threshold: float) -> List[int]:
             "--threads", "1",
             "-v", "0",
         ]
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"mmseqs easy-cluster failed (exit {result.returncode}): "
+                f"{result.stderr[-2000:]}")
 
         # Parse cluster TSV: rep_id \t member_id
         tsv_path = out_prefix + "_cluster.tsv"
@@ -727,12 +731,22 @@ def propagate_clones_to_light(
     # one so the light inherits the real BCR's clone.
     umi_vals, umi_col = resolve_umi_counts(heavy_celled)
     if umi_col is None:
-        log.warning(
-            "propagate: no usable UMI/count column (looked for %s); cells with "
-            "multiple heavy contigs will hand the light chain an arbitrary "
-            "contig's clone instead of the most abundant one.",
-            ", ".join(UMI_COUNT_COLUMNS),
-        )
+        # Without UMI, picking a "dominant" contig among 2+ candidates would
+        # depend on input row order, not biology (the same defect this fixed
+        # in qc.py's chain selection). A single candidate is unambiguous
+        # either way, so only cells with a real choice to make are an error.
+        dup_counts = heavy_celled[col_cell].value_counts()
+        ambiguous = dup_counts[dup_counts > 1]
+        if len(ambiguous):
+            raise ValueError(
+                f"propagate: no usable UMI/count column (looked for "
+                f"{', '.join(UMI_COUNT_COLUMNS)}), and {len(ambiguous)} cell(s) "
+                f"have more than one heavy contig (e.g. "
+                f"{ambiguous.index[:5].tolist()}) -- picking one would depend "
+                f"on input row order, not the true dominant receptor. Provide "
+                f"a UMI/count column, or resolve upstream to one heavy contig "
+                f"per cell."
+            )
         ranked_heavy = heavy_celled
     else:
         ranked_heavy = heavy_celled.assign(_umi=umi_vals).sort_values(
