@@ -9,7 +9,8 @@ Each release is stored in its own versioned subdirectory:
   <outdir>/<release>/version.txt
 
 The release label is auto-detected from the IMGT website unless --imgt-release
-is specified. Default fallback: IMGT_vquest_release202518-3.
+is specified. Auto-detection failure aborts the run rather than silently
+falling back to a hardcoded release label -- pass --imgt-release to bypass it.
 
 Usage:
     python scripts/fetch_imgt.py -o imgtdb_base
@@ -43,6 +44,16 @@ QUERIES: dict[tuple[str, str], str] = {
     ("IGK", "J"): "IGKJ",
     ("IGL", "V"): "IGLV",
     ("IGL", "J"): "IGLJ",
+    ("TRA", "V"): "TRAV",
+    ("TRA", "J"): "TRAJ",
+    ("TRB", "V"): "TRBV",
+    ("TRB", "D"): "TRBD",
+    ("TRB", "J"): "TRBJ",
+    ("TRG", "V"): "TRGV",
+    ("TRG", "J"): "TRGJ",
+    ("TRD", "V"): "TRDV",
+    ("TRD", "D"): "TRDD",
+    ("TRD", "J"): "TRDJ",
 }
 
 
@@ -51,20 +62,30 @@ def fetch_current_release() -> str:
 
     Scrapes https://www.imgt.org/vquest/refseqh.html for a pattern like
     'release 202612-4' and returns 'IMGT_vquest_release202612-4'.
-    Falls back to DEFAULT_RELEASE on failure.
+
+    Raises:
+        RuntimeError: detection failed (network error or page layout
+            changed). Callers must not silently substitute a hardcoded
+            release here -- the downloaded data and the release name
+            recorded in provenance metadata would then disagree, and a
+            past hardcoded default has already turned out to be mislabeled
+            (see IMGT_vquest_release202518-3 in git history). Pass
+            --imgt-release explicitly to bypass detection instead.
     """
+    req = Request(IMGT_RELEASE_URL, headers={"User-Agent": "Mozilla/5.0 (compatible; repseq/1.0)"})
     try:
-        req = Request(IMGT_RELEASE_URL, headers={"User-Agent": "Mozilla/5.0 (compatible; repseq/1.0)"})
         with urlopen(req, timeout=15) as resp:
             html = resp.read().decode("utf-8", errors="replace")
-        m = re.search(r"release[\s_]*(\d{6}-\d+)", html, re.IGNORECASE)
-        if m:
-            label = f"IMGT_vquest_release{m.group(1)}"
-            print(f"  Auto-detected IMGT release: {label}")
-            return label
-    except Exception as e:
-        print(f"  WARNING: could not detect IMGT release ({e}), using default: {DEFAULT_RELEASE}", file=sys.stderr)
-    return DEFAULT_RELEASE
+    except (URLError, OSError, UnicodeError) as e:
+        raise RuntimeError(f"could not reach IMGT to auto-detect the release ({e})") from e
+    m = re.search(r"release[\s_]*(\d{6}-\d+)", html, re.IGNORECASE)
+    if not m:
+        raise RuntimeError(
+            "could not find a release label on the IMGT release page "
+            "(site layout may have changed)")
+    label = f"IMGT_vquest_release{m.group(1)}"
+    print(f"  Auto-detected IMGT release: {label}")
+    return label
 
 
 def list_versions(outdir: str) -> None:
@@ -87,11 +108,19 @@ def list_versions(outdir: str) -> None:
         print(f"No versions found in {outdir}")
 
 
-def _build_url(gene_label: str, species: str = "Homo sapiens") -> str:
-    """Build the IMGT GeneDB URL for a given gene label and species."""
+def _build_url(gene_label: str, species: str = "Homo sapiens", gapped: bool = False) -> str:
+    """Build the IMGT GeneDB URL for a given gene label and species.
+
+    query=7.2 is "F+ORF+in-frame P nucleotide sequences" (ungapped).
+    query=7.1 is "F+ORF+in-frame P nucleotide sequences with IMGT gaps" —
+    required for MakeDb.py (Change-O), which needs IMGT-numbered spacers
+    to align D/J junctions; without them MakeDb fails every sequence
+    ("Junction does not match... position 310").
+    """
     from urllib.parse import urlencode
+    query_code = "7.1" if gapped else "7.2"
     params = urlencode({
-        "query": f"7.2+{gene_label}",
+        "query": f"{query_code}+{gene_label}",
         "species": species,
     })
     return f"{IMGT_BASE}?{params}"
@@ -143,7 +172,7 @@ def _extract_fasta(html: str) -> str:
             if line.startswith(">") and gene_in_header_re.search(line):
                 in_fasta = True
                 fasta_lines.append(line)
-            elif in_fasta and re.match(r"^[ACGTNacgtn]+$", line):
+            elif in_fasta and re.match(r"^[ACGTNacgtn.]+$", line):
                 fasta_lines.append(line)
             elif in_fasta and line.startswith(">"):
                 # Next header without gene pattern — stop
@@ -172,10 +201,11 @@ def _extract_fasta(html: str) -> str:
     return "\n".join(fasta_lines) + "\n" if fasta_lines else ""
 
 
-def fetch_gene_fasta(gene_label: str, species: str = "Homo sapiens") -> str:
+def fetch_gene_fasta(gene_label: str, species: str = "Homo sapiens", gapped: bool = False) -> str:
     """Fetch FASTA sequences for a gene label from IMGT GeneDB."""
-    url = _build_url(gene_label, species)
-    print(f"  Fetching {gene_label} from IMGT GeneDB...")
+    url = _build_url(gene_label, species, gapped=gapped)
+    tag = " (gapped)" if gapped else ""
+    print(f"  Fetching {gene_label}{tag} from IMGT GeneDB...")
     html = _fetch_html(url)
     fasta = _extract_fasta(html)
     n_seqs = fasta.count(">")
@@ -191,12 +221,19 @@ def run(
 ) -> None:
     import datetime
 
-    # Resolve release label: CLI arg > auto-detect from IMGT website > default
+    # Resolve release label: CLI arg > auto-detect from IMGT website.
+    # No silent fallback to a hardcoded default -- see fetch_current_release.
     if imgt_release:
         release_label = imgt_release
     else:
         print("Detecting current IMGT release...")
-        release_label = fetch_current_release()
+        try:
+            release_label = fetch_current_release()
+        except RuntimeError as e:
+            raise SystemExit(
+                f"ERROR: {e}. Pass --imgt-release <label> to continue without "
+                f"auto-detection (e.g. --imgt-release {DEFAULT_RELEASE})."
+            ) from e
 
     out = Path(outdir)
     vdj_dir = out / release_label / "human" / "vdj"
@@ -205,24 +242,37 @@ def run(
     print(f"Release: {release_label}")
     print(f"Output:  {vdj_dir}\n")
 
+    matched = [q for q in QUERIES if q[0].startswith(locus)]
+    if not matched:
+        valid = sorted({chain[:2] for chain, _ in QUERIES})
+        raise SystemExit(
+            f"--locus {locus!r} matches no entry in QUERIES (valid prefixes: "
+            f"{', '.join(valid)}). Refusing to silently fetch nothing."
+        )
+
     errors = []
     for (chain, segment), gene_label in QUERIES.items():
         if not chain.startswith(locus):
             continue
-        fname = vdj_dir / f"imgt_human_{chain}_{segment}.fasta"
-        print(f"[{chain} {segment}] {gene_label}")
-        try:
-            fasta = fetch_gene_fasta(gene_label, species=species_name)
-            if not fasta.strip():
-                print(f"  WARNING: empty response for {gene_label}", file=sys.stderr)
-                errors.append(gene_label)
-            else:
-                fname.write_text(fasta)
-                print(f"  Saved → {fname}")
-        except Exception as exc:
-            print(f"  ERROR: {exc}", file=sys.stderr)
-            errors.append(gene_label)
-        time.sleep(1.0)  # be polite to IMGT server
+        # Fetch both the ungapped set (imgt_human_X_Y.fasta, used by igblastn
+        # search DBs) and the IMGT-gapped set (..._gapped.fasta, required by
+        # MakeDb.py/Change-O — without IMGT-numbered spacers MakeDb fails
+        # every sequence with "Junction does not match... position 310").
+        for gapped, suffix in [(False, ""), (True, "_gapped")]:
+            fname = vdj_dir / f"imgt_human_{chain}_{segment}{suffix}.fasta"
+            print(f"[{chain} {segment}{' gapped' if gapped else ''}] {gene_label}")
+            try:
+                fasta = fetch_gene_fasta(gene_label, species=species_name, gapped=gapped)
+                if not fasta.strip():
+                    print(f"  WARNING: empty response for {gene_label}{suffix}", file=sys.stderr)
+                    errors.append(gene_label + suffix)
+                else:
+                    fname.write_text(fasta)
+                    print(f"  Saved → {fname}")
+            except Exception as exc:
+                print(f"  ERROR: {exc}", file=sys.stderr)
+                errors.append(gene_label + suffix)
+            time.sleep(1.0)  # be polite to IMGT server
 
     if errors:
         print(f"\nWARNING: Failed to fetch: {', '.join(errors)}", file=sys.stderr)

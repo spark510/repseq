@@ -212,7 +212,51 @@ __marimo__/
 # repseq data (large, generated)
 imgtdb_base/
 output/
-protocols/
+runs/
 samplesheet.csv
 pipeline_config_test.yml
 scripts/total_command.txt
+
+# Third-party reference clone (tuonglab/dandelion) -- consulted while porting,
+# not part of this package. 663 MB.
+dandelion/
+
+# Real study data: 10x matrices, FASTQ, souporcell output, reference results.
+# 3.2 GB, and it carries patient-identifying sample names.
+test/
+
+# Superseded name of this package; kept locally for provenance only.
+c2b2/
+c2b2-main.zip
+
+# Scratch inputs left in the repo root by ad-hoc runs.
+/sample1.fastq
+/vprimer.fasta
+/mid.fasta
+/cprimer.fasta
+/total_command.txt
+/work_GSE328165_bcr/
+/circos_example*.png
+
+# Sample sheets point at absolute /nfs paths and name real study samples.
+samplesheets/
+pipeline_config_nmosd.yml
+
+# NOTE: protocols/ is deliberately NOT ignored. The primer FASTAs decide how
+# reads are trimmed and therefore what the results are, so they belong in
+# version control alongside the code that references them.
+
+# Raw and intermediate data. Sequencing reads and run archives are large and
+# live on NFS; what belongs in git is what DEFINES a run, not its input bytes.
+# Ignore everything under data/, then re-include only the small files that
+# define a run. A bare "data/" cannot be undone by a later "!" rule -- git
+# never descends into an excluded directory -- so the exclusion has to be
+# written per-level.
+data/**
+!data/adto_bulk_bcr/
+!data/adto_bulk_bcr/samplesheet_*.csv
+!data/adto_bulk_bcr/*_decision*.tsv
+!data/adto_bulk_bcr/*_mAb_HC_own_v2.fasta
+
+results/
+experiment/

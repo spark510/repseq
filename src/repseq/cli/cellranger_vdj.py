@@ -109,11 +109,10 @@ def main() -> None:
     logging.basicConfig(filename=log_path, level=logging.INFO, format="%(message)s")
 
     # Initial logging
-    try:
-        version = subprocess.run(["cellranger", "--version"], capture_output=True, text=True)
-        logging.info(version.stdout.strip())
-    except FileNotFoundError:
-        logging.warning("cellranger executable not found; proceeding anyway")
+    if shutil.which("cellranger") is None:
+        raise SystemExit("cellranger executable not found in PATH")
+    version = subprocess.run(["cellranger", "--version"], capture_output=True, text=True)
+    logging.info(version.stdout.strip())
     logging.info(f"--localcores={args.cores}; --localmem={args.mem}")
     if args.specify_chain:
         logging.info("--chain specified")
@@ -123,6 +122,7 @@ def main() -> None:
     lines = [l.strip() for l in path_list.read_text().splitlines() if l.strip()]
     logging.info(f"N_LINES: {len(lines)}")
 
+    failed: List[str] = []
     for idx, line in enumerate(lines, start=1):
         parts = line.split(";")
         cur_id = parts[0]
@@ -155,7 +155,14 @@ def main() -> None:
         ] + build_chain(args)
 
         with open(sample_log, "w") as log_fh:
-            subprocess.run(cmd, stdout=log_fh, stderr=subprocess.STDOUT, check=False)
+            result = subprocess.run(cmd, stdout=log_fh, stderr=subprocess.STDOUT, check=False)
+
+        if result.returncode != 0:
+            logging.error(
+                f"cellranger failed for sample {cur_id} (exit {result.returncode}); "
+                f"see {sample_log}. Leaving its output directory untouched.")
+            failed.append(cur_id)
+            continue
 
         sample_out = path_output / cur_id
         if args.delete_bam:
@@ -172,6 +179,12 @@ def main() -> None:
         mri = sample_out / f"{cur_id}.mri.tgz"
         if mri.exists():
             mri.unlink()
+
+    if failed:
+        logging.error(f"{len(failed)}/{len(lines)} sample(s) failed: {', '.join(failed)}")
+        raise SystemExit(
+            f"cellranger vdj failed for {len(failed)}/{len(lines)} sample(s): "
+            f"{', '.join(failed)} (see {path_aux})")
 
     logging.info("ALL DONE")
 

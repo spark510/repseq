@@ -41,7 +41,12 @@ SAMPLESHEET_OPTIONAL = {
     "filename_R1", "filename_R2", "filename_I1", "filename",
     "tissue", "sex", "age", "biomaterial_provider",
     "intervention", "disease_diagnosis",
-    "collection_time_point_relative", "cell_subset",
+    "collection_time_point_relative", "cell_subset", "celltype",
+    # Data modality ("bulk"/"10x"/"mAb"), when the row's own input format
+    # doesn't imply it -- an mAb spike-in panel arrives as FASTA exactly like
+    # any other assembled bulk repertoire, and collapse_duplicates' preserve
+    # rule (col_preserve/val_preserve) matches this value exactly.
+    "seq_type",
     # Multiplexed 10x: demux_file is the barcode->donor table for this row's GEM
     # well. It is normally produced from the paired GEX run, so a VDJ row points
     # at its GEX partner's file (AQP4_Fz_VDJ6_BCR -> AQP4_Fz_GEX6_GEX.best_cluster.tsv);
@@ -51,6 +56,55 @@ SAMPLESHEET_OPTIONAL = {
     # see _parse_demux_subject_map / test/src/make_repseq_samplesheet.py.
     "demux_file", "demux_format", "demux_subject_map",
 }
+
+# Samplesheet columns that describe biological/provenance distinctions worth
+# carrying into the working table -- e.g. a future dataset draws the same
+# sample_id (same compartment label) at two different timepoints, or under
+# two different interventions. File-path and demux-plumbing columns are
+# deliberately excluded (not biological, meaningless once concatenated).
+# Carried through by _concat_tsvs_for_subject() so any of these can later be
+# named in Config.col_distinct without a code change -- collapse_duplicates()
+# already validates every col_distinct_vec entry exists in the dataframe, so
+# a column not actually present in the samplesheet fails loudly there rather
+# than silently over-collapsing across it.
+SAMPLESHEET_METADATA_PASSTHROUGH = {
+    "tissue", "sex", "age", "biomaterial_provider",
+    "intervention", "disease_diagnosis", "collection_time_point_relative", "cell_subset",
+    "celltype",
+}
+
+# A few passthrough columns are named one way in the samplesheet and another
+# in the working table. "celltype" -> "cell_type" matches the AIRR-adjacent
+# name the reference R pipeline emits (alongside tissue), so downstream
+# analysis reads the same column name from either pipeline's output.
+SAMPLESHEET_METADATA_RENAME = {"celltype": "cell_type"}
+
+# Text that means "missing" once a value has been through a CSV round-trip.
+# Mirrors the set qc.py's contamination checks use, for the same reason: these
+# are values, not absences, and nothing downstream can tell them apart.
+_NA_TEXT = {"", "nan", "none", "na", "<na>", "null"}
+
+
+def _resolve_seq_type(meta: dict, dir_type: str) -> str:
+    """The data modality of a sample -- "10x", "bulk" or "mAb".
+
+    This is deliberately not the file format: collapse_duplicates protects mAb
+    rows by matching col_preserve/val_preserve ("seq_type"/"mAb") exactly, so a
+    panel labelled by its container ("fasta") loses that protection and its
+    sequences get eaten as duplicates of the repertoire reads they cluster with.
+
+    The samplesheet's own seq_type wins, because an mAb panel is a fact about
+    the material, not about the format it arrived in; the cell_subset check is
+    a fallback so a sheet written before that column existed still marks its
+    panel. Both bulk formats (reads via annotate_fastq, assembled FASTA) are
+    "bulk".
+    """
+    declared = (meta.get("seq_type") or "").strip()
+    if declared:
+        return declared
+    if "monoclonal antibody" in (meta.get("cell_subset") or "").lower():
+        return "mAb"
+    return {"fastq": "bulk", "fasta": "bulk"}.get(dir_type, dir_type)
 
 
 def parse_samplesheet(path: Path) -> list[dict[str, str]]:
@@ -197,6 +251,51 @@ def group_rows_by_input_type(
 # Config
 # ---------------------------------------------------------------------------
 
+def _load_yaml_with_extends(path: Path, _seen: tuple = ()) -> tuple[dict, set]:
+    """Load a config, resolving an optional ``extends:`` chain.
+
+    Returns (merged values, keys this file or its parents set explicitly).
+
+    These runs differ from each other in two keys out of twenty-nine -- the
+    subject's run_id and its samplesheet -- and everything that actually
+    decides the science (IMGT release, clone threshold, segment limits,
+    preprocess protocol) is copied identically into every file. That is not a
+    tidiness problem: a setting added to five of six files and forgotten in
+    the sixth runs that subject on a different basis, silently, and the only
+    evidence is a number that looks plausible.
+
+    A child's own keys win over the parent's. ``preprocess`` is merged one
+    level deep, since overriding e.g. sample_workers should not drop the
+    primers with it.
+    """
+    path = path.resolve()
+    if path in _seen:
+        chain = " -> ".join(p.name for p in (*_seen, path))
+        raise ValueError(f"circular extends in config: {chain}")
+    with open(path) as fh:
+        data = yaml.safe_load(fh) or {}
+
+    parent_path = data.pop("extends", None)
+    if parent_path is None:
+        return data, set(data)
+
+    parent_file = Path(parent_path).expanduser()
+    if not parent_file.is_absolute():
+        parent_file = (path.parent / parent_file).resolve()
+    if not parent_file.is_file():
+        raise ValueError(
+            f"{path.name}: extends {parent_path!r}, which does not exist "
+            f"(looked at {parent_file})")
+
+    base, base_explicit = _load_yaml_with_extends(parent_file, (*_seen, path))
+    merged = {**base, **data}
+    if isinstance(base.get("preprocess"), dict) and isinstance(data.get("preprocess"), dict):
+        merged["preprocess"] = {**base["preprocess"], **data["preprocess"]}
+    # A key the parent set is still "set by this config" as far as anything
+    # asking "did the user ask for this?" is concerned.
+    return merged, base_explicit | set(data)
+
+
 @dataclass
 class WorkflowConfig:
     """Configuration for building the workflow commands."""
@@ -222,6 +321,23 @@ class WorkflowConfig:
     cell_qc_logic: str = "1H_min1L"    # 1H_1L | 1H_min1L | 1H | 1H_min1L_or_min1H_1L
     strict_heavy: bool = False         # True = R-faithful exactly-1-heavy (drop multi-heavy)
     annotate_dual: bool = False        # annotate dual-chain info instead of discarding it
+    # How a cell's representative receptor is chosen (10x only).
+    #   "chain_count"   : cell_qc_logic/strict_heavy above -- a cell with an
+    #                     extra productive heavy is discarded.
+    #   "dominant_pair" : keep the top-UMI H+L pair and treat the extra chain as
+    #                     evidence (ambient vs doublet) rather than grounds for
+    #                     removal, so ambient VDJ from an expanded plasma-cell
+    #                     clone stops preferentially deleting plasma cells.
+    cell_qc_method: str = "chain_count"
+    # dominant_pair thresholds. None -> the defaults in repseq.dominant_pair.
+    # These are exploratory values, not biological constants: run
+    # `repseq.cli.dominant_pair --diagnose-only` on the data and look at the
+    # second-heavy UMI/ratio distributions before pinning them.
+    dp_ambient_ratio: Optional[float] = None
+    dp_ambient_abs_umi: Optional[float] = None
+    dp_doublet_ratio: Optional[float] = None
+    dp_recurrence_min_cells: Optional[int] = None
+    dp_drop_doublets: bool = False     # False = flag only; combine with GEX doublet calls
     presto_cleanup: bool = True        # auto-remove intermediate files after pipeline
     nproc: int = 4
     species: str = "Homo_sapiens"
@@ -261,12 +377,70 @@ class WorkflowConfig:
     # when the samplesheet gives no demux_file. Samples without one are left
     # unsplit. Set False to demultiplex only where demux_file is explicit.
     demux_auto: bool = True
-    # Reuse a sample's existing annotate output instead of re-running it. The
-    # check is pure file existence — it has no idea the QC/MakeDb parameters
-    # changed — so any run that alters cell_qc_logic / strict_heavy / qc_col_na /
-    # annotate_c / the IMGT reference must set this False or the old output is
-    # silently kept.
+    # Reuse a sample's existing annotate output instead of re-running it.
+    # annotate records the parameters that produced each sample's output and
+    # re-runs the sample when they no longer match, so changing cell_qc_logic /
+    # strict_heavy / qc_col_na / annotate_c / cell_qc_method / a dp_* threshold /
+    # the IMGT reference invalidates the cached result rather than being
+    # silently ignored. Output written before fingerprinting existed has no
+    # record and is re-run once.
     annotate_skip_existing: bool = True
+    # Preprocess deletes a sample's output folder before regenerating it, so a
+    # re-run with this off destroys the previous result before producing
+    # anything -- and these runs routinely symlink data/presto at an archived
+    # copy shared with other runs, where "regenerate" means "delete the
+    # archive". Reuse is gated on a full parameter + read-content fingerprint,
+    # so anything that would actually change the output still recomputes.
+    preprocess_skip_existing: bool = True
+    # Figures + compartment-sharing tables from the finished clone table.
+    # Off unless asked for: it is reporting, not analysis, and its honeycombs
+    # assume the tissue/cell_type/seq_type columns the samplesheet supplies.
+    clone_report: bool = False
+    clone_report_mab_decision: str = ""
+    clone_report_scopes: str = "characterized,all_mab"
+    clone_report_formats: str = "png,eps"
+    clone_report_circos_split: str = "tissue"
+    clone_report_span_mode: str = "r"
+    # Put the subject's clone table beside its figures (zipped) so the report
+    # folder is self-contained -- worth it when the folder gets copied to
+    # shared storage, pointless when it stays next to data/combined/.
+    clone_report_copy_table: bool = False
+    # Config keys the YAML set explicitly; empty when built in code or from
+    # CLI flags alone. See from_yaml and _auto_disable_tigger_for_10x.
+    _explicit_keys: frozenset = frozenset()
+    # Minimum reads backing a UMI consensus for it to reach annotation. pRESTO
+    # writes both the full set and an "_atleast-2" subset; 2 drops singleton-UMI
+    # consensus sequences, which carry uncorrected sequencing error because a
+    # single read has nothing to be corrected against. Set 1 to annotate every
+    # consensus sequence instead.
+    presto_min_reads: int = 2
+    # tigger::inferGenotype(find_unmutated=). TRUE restricts genotyping to
+    # sequences that exactly match a germline, which is what tigger, its own R
+    # wrapper (old/bcr_tigger.R) and this package's CLI all default to; the
+    # pipeline used to hardcode FALSE here with no stated reason, and the flag
+    # never reached the genotyper anyway.
+    tigger_find_unmutated: bool = True
+    # "frequency" (tigger::inferGenotype) or "bayesian" (inferGenotypeBayesian,
+    # which also reports k_diff -- how decisively the winning zygosity model
+    # beat the next one, so a marginal call is visible rather than implied).
+    tigger_genotype_method: str = "frequency"
+    # Novel-allele inference. On by default, matching dandelion's own tigger
+    # wrapper (external/immcantation/tigger-genotype.R, tigger.py), which
+    # defaults NOVEL="YES" -- including for 10x, despite its shallower
+    # per-cell assembly meaning fewer full-length, low-noise sequences per V
+    # gene to separate a true germline polymorphism from assembly noise.
+    # Only makes sense once the genotype germline set reaches
+    # create_germlines, which it does (see _germline_v_reference), so a
+    # name findNovelAlleles puts in v_call_genotyped is never orphaned.
+    tigger_find_novel: bool = True
+    tigger_novel_germline_min: int = 50   # sequences before a germline is examined
+    tigger_novel_min_seqs: int = 50       # sequences that must carry the candidate
+    # Cross-sample contamination: BCRs sharing both a UMI and a sequence across
+    # samples are one molecule counted twice. "drop_minor" removes the trace
+    # copy (the sample whose read support is contamination_min_ratio-fold
+    # lower), "diagnose_only" reports without changing the data, "off" skips it.
+    contamination_action: str = "drop_minor"
+    contamination_min_ratio: float = 10.0
     run_igblast: bool = False  # run igblastn before MakeDb (set True for fresh FASTA input)
     annotate_c: bool = True   # annotate C-region (requires c_region_db)
     # TIgGER personalized V-gene genotyping. Its novel-allele test needs enough
@@ -427,8 +601,7 @@ class WorkflowConfig:
         if yaml is None:
             raise ImportError("PyYAML is required to load config files: pip install pyyaml")
         config_path = Path(path).resolve()
-        with open(config_path) as fh:
-            data = yaml.safe_load(fh) or {}
+        data, explicit = _load_yaml_with_extends(config_path)
         # Normalize dataset_root to Path
         if "dataset_root" in data:
             data["dataset_root"] = Path(data["dataset_root"]).expanduser()
@@ -436,11 +609,111 @@ class WorkflowConfig:
         known = {f.name for f in cls.__dataclass_fields__.values()}
         unknown = set(data.keys()) - known
         if unknown:
-            log.warning("Unknown keys in config YAML (typo?): %s", ", ".join(sorted(unknown)))
-        filtered = {k: v for k, v in data.items() if k in known}
-        obj = cls(**filtered)
+            raise ValueError(
+                f"Unknown key(s) in config YAML {config_path}: {sorted(unknown)}. "
+                f"A typo here (e.g. clone_thresold) used to be dropped silently "
+                f"and the run proceeded with that field's default instead -- "
+                f"which for something like clone_threshold changes the result "
+                f"without any error. Remove or fix the key(s), or check "
+                f"WorkflowConfig for the correct name."
+            )
+        obj = cls(**data)
         obj._config_dir = config_path.parent
+        # Which keys the file actually set, so a later default-override (e.g.
+        # turning tigger off for 10x) can tell "the user did not say" from
+        # "the user asked for this" and leave an explicit choice alone.
+        obj._explicit_keys = frozenset(explicit)
+        obj.validate()
         return obj
+
+    def validate(self) -> None:
+        """Check config values that are silently wrong otherwise.
+
+        An unrecognized enum-like string (e.g. ``input_type: 10X``) or an
+        out-of-range number does not raise on its own -- it just makes some
+        later ``if c.input_type == "10x"`` branch not match, so the run
+        takes the wrong code path with no error pointing back at the config.
+        Call this once, after all overrides (YAML + CLI flags) are applied.
+        """
+        from repseq.qc import _RECOGNIZED_HL
+
+        errors: list[str] = []
+
+        def _enum(name: str, value, allowed) -> None:
+            if value not in allowed:
+                errors.append(f"{name}={value!r} must be one of {sorted(allowed)}")
+
+        _enum("input_type", self.input_type, {"fasta", "fastq", "10x"})
+        _enum("locus", self.locus, {"IG", "TR"})
+        _enum("clone_mode", self.clone_mode, {"heavy", "hl", "propagate"})
+        _enum("cell_qc_method", self.cell_qc_method, {"chain_count", "dominant_pair"})
+        _enum("cell_qc_logic", self.cell_qc_logic, _RECOGNIZED_HL)
+        _enum("tigger_genotype_method", self.tigger_genotype_method,
+              {"frequency", "bayesian"})
+        _enum("contamination_action", self.contamination_action,
+              {"drop_minor", "diagnose_only", "off"})
+
+        if self.nproc < 1:
+            errors.append(f"nproc must be >= 1; got {self.nproc}")
+
+        # One value, or one per subject as a comma-separated list -- infer_clone
+        # (_parse_threshold_map) takes both, and this string is handed to it
+        # verbatim, so validating only the scalar form rejected configs the
+        # pipeline itself supports.
+        parts = [p.strip() for p in str(self.clone_threshold).split(",") if p.strip()]
+        if not parts:
+            errors.append(f"clone_threshold must not be empty; got {self.clone_threshold!r}")
+        for part in parts:
+            try:
+                thresh = float(part)
+            except (TypeError, ValueError):
+                errors.append(
+                    f"clone_threshold must be a number, or one number per subject "
+                    f"separated by commas; got {self.clone_threshold!r}")
+                break
+            if not (0 < thresh <= 1):
+                errors.append(
+                    f"clone_threshold must be in (0, 1] (a normalized distance "
+                    f"threshold); got {thresh}")
+
+        for name, value, lo, hi in [
+            ("dp_ambient_ratio", self.dp_ambient_ratio, 0, 1),
+            ("dp_doublet_ratio", self.dp_doublet_ratio, 0, 1),
+        ]:
+            if value is not None and not (lo <= value <= hi):
+                errors.append(f"{name} must be in [{lo}, {hi}]; got {value}")
+
+        for name, value in [
+            ("dp_ambient_abs_umi", self.dp_ambient_abs_umi),
+            ("contamination_min_ratio", self.contamination_min_ratio),
+        ]:
+            if value is not None and value < 0:
+                errors.append(f"{name} must be >= 0; got {value}")
+
+        if self.dp_recurrence_min_cells is not None and self.dp_recurrence_min_cells < 1:
+            errors.append(
+                f"dp_recurrence_min_cells must be >= 1; got {self.dp_recurrence_min_cells}")
+
+        for name, value in [
+            ("tigger_novel_germline_min", self.tigger_novel_germline_min),
+            ("tigger_novel_min_seqs", self.tigger_novel_min_seqs),
+        ]:
+            if value < 1:
+                errors.append(f"{name} must be >= 1; got {value}")
+
+        # Not just ">= 1": pRESTO only ever writes the unfiltered set (1) and
+        # the at-least-2 subset (2) (SplitSeq --num 2 in bulk_abseq). Any
+        # other value named a file that would never exist, failing much
+        # later in _annotate_csv_row -- often after preprocess had already
+        # run to completion.
+        if self.presto_min_reads not in (1, 2):
+            errors.append(
+                f"presto_min_reads must be 1 or 2 (pRESTO writes no other "
+                f"subset); got {self.presto_min_reads}")
+
+        if errors:
+            raise ValueError(
+                "WorkflowConfig.validate: " + "; ".join(errors))
 
 
 # ---------------------------------------------------------------------------
@@ -461,6 +734,7 @@ STEP_NAMES = [
     "collapse_duplicates",
     "mutation",
     "combine_mutation",
+    "clone_report",
 ]
 
 
@@ -476,6 +750,11 @@ class BCRWorkflow:
         # Stays None with --start-from combine_mutation, where every file on
         # disk is by definition from an earlier run and must be combined.
         self._mutation_started_at: float | None = None
+        # Combined tables combine_mutation wrote in THIS run. clone_report
+        # keys on it so it cannot report on a file left by an earlier run.
+        self._combined_written: list = []
+        # Steps --start-from skipped in this run. See clone_report.
+        self._skipped_steps: list = []
 
     # -----------------------------------------------------------------
     # Provenance
@@ -617,6 +896,7 @@ class BCRWorkflow:
                 input_type_spec(t).needs_preprocess
                 for t in group_rows_by_input_type(self._samplesheet_rows, c.input_type)
             )
+            self._auto_disable_tigger_for_10x()
             self._generate_annotate_csv(dry_run=dry_run)
             if self._annotate_run_types and len(self._annotate_run_types) > 1:
                 log.info("[samplesheet] mixed batch detected -> annotate run_types=%s",
@@ -630,6 +910,10 @@ class BCRWorkflow:
             steps.append(("preprocess", "preprocess", False))
         steps.extend([
             ("annotate", "annotate", False),
+            # Runs on the per-sample annotate output, before concat merges the
+            # samples together and the evidence (which sample a molecule came
+            # from) is gone.
+            ("_bridge_contamination", "_bridge_contamination", True),
             ("_bridge_annotate_to_tigger", "_bridge_annotate_to_tigger", True),
         ])
 
@@ -670,7 +954,26 @@ class BCRWorkflow:
                 ("_bridge_collapse_to_mutation", "_bridge_collapse_to_mutation", True),
                 ("mutation", "mutation", False),
                 ("combine_mutation", "combine_mutation", False),
+                ("clone_report", "clone_report", False),
             ])
+
+        # start_from/stop_after must name a step that actually exists in
+        # THIS run's dynamically-built list -- argparse only checks against
+        # the static union of every possible step (STEP_NAMES), which still
+        # accepts e.g. --start-from tigger on a locus="TR" run, where "tigger"
+        # never appears (TR uses tcr_clone instead). Unvalidated, that made
+        # start_from skip every step silently (0 steps run, exit 0) and
+        # stop_after never match (running the whole pipeline instead of
+        # stopping early) -- the exact opposite of what was asked, with
+        # nothing to say so.
+        visible_steps = [name for name, _, is_bridge in steps if not is_bridge]
+        for label, requested in (("start_from", start_from), ("stop_after", stop_after)):
+            if requested is not None and requested not in visible_steps:
+                raise ValueError(
+                    f"{label}={requested!r} is not a step in this run "
+                    f"(locus={c.locus!r}, has_fastq_rows={has_fastq_rows}). "
+                    f"Steps for this run: {visible_steps}"
+                )
 
         # --start-from: skip steps until we reach the target
         skipping = bool(start_from)
@@ -679,6 +982,11 @@ class BCRWorkflow:
                 if step_name == start_from:
                     skipping = False
                 else:
+                    # Recorded, not just skipped: a later step needs to tell
+                    # "the step that produces my input did not run this time,
+                    # so the file on disk is the intended input" from "it ran
+                    # and produced nothing, so there is no input".
+                    self._skipped_steps.append(step_name)
                     continue
 
             fn = getattr(self, method_name)
@@ -689,6 +997,23 @@ class BCRWorkflow:
             else:
                 log.info("[step] %s", step_name)
                 fn(dry_run=dry_run)
+
+            # Free pRESTO intermediates as soon as preprocess is done rather
+            # than waiting for the whole pipeline to finish: annotate onward
+            # only ever reads the "-final_..." files presto_cleanup keeps
+            # (see KEEP_PATTERNS), so nothing downstream depends on the
+            # intermediate files this removes. Without this, a single bulk
+            # run can sit on tens of GB of removable intermediates for the
+            # entire annotate/tigger/.../mutation tail -- multiplied across
+            # concurrent runs, that is what actually exhausts disk, not the
+            # final per-run footprint.
+            # Skip when stop_after=="preprocess": that call still exists to
+            # let you stop right there and inspect the raw intermediates, and
+            # cleaning them out from under that would defeat the point.
+            if (not dry_run and step_name == "preprocess" and has_fastq_rows
+                    and stop_after != "preprocess"
+                    and getattr(c, "presto_cleanup", True)):
+                self._presto_cleanup()
 
             # --stop-after: break after the target step completes
             if stop_after and step_name == stop_after:
@@ -784,13 +1109,31 @@ class BCRWorkflow:
 
         if eff_type == "fastq":
             # pRESTO has not run yet when this CSV is written; name the output it
-            # will produce (annotate runs after preprocess). Prefer the
-            # duplicate-filtered file when a previous run already made one.
+            # will produce (annotate runs after preprocess).
+            #
+            # The file is chosen from config, NOT from what happens to be on
+            # disk. Testing existence here made the choice depend on whether the
+            # run had been executed before: this CSV is written before
+            # preprocess, so a fresh run never saw the atleast-2 file and
+            # silently fell back to the unfiltered one, while a re-run of the
+            # same config picked atleast-2 and analysed a different (5x smaller)
+            # set of sequences.
             presto_dir = c.data_dir() / "presto" / sample_id
-            fasta_atleast2 = presto_dir / f"{sample_id}-final_collapse-unique_atleast-2.fasta"
-            fasta_unique = presto_dir / f"{sample_id}-final_collapse-unique.fasta"
-            fasta_path = fasta_atleast2 if fasta_atleast2.exists() else fasta_unique
-            return [sample_id, str(fasta_path), eff_type, ""]
+            if c.presto_min_reads == 1:
+                name = f"{sample_id}-final_collapse-unique.fasta"
+            elif c.presto_min_reads == 2:
+                name = f"{sample_id}-final_collapse-unique_atleast-2.fasta"
+            else:
+                # preprocess splits at 2 (SplitSeq --num 2 in bulk_abseq) and
+                # converts only those two outputs to FASTA, so any other value
+                # names a file that will never exist -- and annotate would fail
+                # with a missing input long after preprocess finished.
+                raise SystemExit(
+                    f"ERROR: presto_min_reads={c.presto_min_reads} is not "
+                    "available. pRESTO writes only the unfiltered set (1) and "
+                    "the at-least-2 subset (2)."
+                )
+            return [sample_id, str(presto_dir / name), eff_type, ""]
 
         fn = row.get("filename", "")
         if input_type_spec(eff_type).uses_10x_annotations:
@@ -932,6 +1275,7 @@ class BCRWorkflow:
         # so per-cell H/L pairing is preserved. Single-sample subjects are left
         # unchanged for backward compatibility.
         multi_sample = len(sample_ids) > 1
+        sample_meta = {r["sample_id"]: r for r in (self._samplesheet_rows or [])}
         dfs: list[pd.DataFrame] = []
         for sample_id in sample_ids:
             path = None
@@ -967,15 +1311,35 @@ class BCRWorkflow:
                 df["is_hvy"] = (
                     df["locus"].astype(str).str.upper().isin({"IGH", "TRB", "TRD"}).astype(int)
                 )
-            # matched_dir is e.g. ".../annotate_10x" or ".../annotate_fastq";
-            # strip the "annotate_" prefix so seq_type reads "10x"/"fastq"/"fasta".
-            # Never clobber a seq_type the input already carries — col_preserve /
-            # val_preserve ("mAb") uses this column to keep spike-in reference
-            # sequences out of duplicate collapse.
+            # See _resolve_seq_type. Never clobber a seq_type the input
+            # already carries (AIRR-TSV passthrough).
+            meta = sample_meta.get(sample_id, {})
             if matched_dir is not None and "seq_type" not in df.columns:
-                df["seq_type"] = matched_dir.name.removeprefix("annotate_")
+                df["seq_type"] = _resolve_seq_type(
+                    meta, matched_dir.name.removeprefix("annotate_")
+                )
             if multi_sample and "cell_id" in df.columns:
                 df["cell_id"] = f"{sample_id}_" + df["cell_id"].astype(str)
+            # Carry through any populated biological/provenance samplesheet
+            # columns (see SAMPLESHEET_METADATA_PASSTHROUGH) -- e.g. two draws
+            # of the same sample_id at different timepoints would otherwise be
+            # indistinguishable by the time collapse_duplicates() groups by
+            # col_distinct_vec. Never clobber a column the input already
+            # carries (AIRR-TSV passthrough), and skip blank values so an
+            # unused column doesn't show up as an empty-string column.
+            for col in SAMPLESHEET_METADATA_PASSTHROUGH:
+                val = meta.get(col, "")
+                out_col = SAMPLESHEET_METADATA_RENAME.get(col, col)
+                # Not just "" -- a samplesheet round-tripped through
+                # DataFrame.to_csv() writes missing values as the literal text
+                # "nan", which is truthy and would be written verbatim into
+                # tissue/cell_type for every row of that sample, then flow
+                # unfiltered into collapse's grouping and every report keyed
+                # on those columns. Same sentinel set qc.py already uses.
+                if str(val).strip().lower() in _NA_TEXT:
+                    continue
+                if val and out_col not in df.columns:
+                    df[out_col] = val
             dfs.append(df)
 
         if not dfs:
@@ -1002,6 +1366,151 @@ class BCRWorkflow:
         pd.DataFrame(rows).to_csv(out_path, index=False)
         log.info("  -> %s (%d rows)", out_path.name, len(rows))
         return out_path
+
+    def _bridge_contamination(self, *, dry_run: bool = False) -> None:
+        """Diagnose, and optionally clean, cross-sample contamination.
+
+        A UMI is a random per-molecule barcode and each sample is its own
+        library prep, so the same UMI on the same sequence in two samples means
+        one molecule was counted twice -- index hopping or handling carryover.
+        Sequence identity alone means nothing here, since one donor carries the
+        same clone in several tissues; the UMI is what separates the two.
+
+        This matters most for exactly the question these datasets are usually
+        asked: a molecule left in the sample it never occupied shows up as
+        cross-tissue clone sharing that did not happen.
+        """
+        import pandas as pd
+
+        from repseq.qc import (
+            check_cross_sample_contamination,
+            drop_contaminant_minor_copies,
+        )
+
+        c = self.config
+        if c.contamination_action == "off":
+            return
+
+        # Only bulk is testable. The check keys on (UMI, sequence) and takes
+        # the UMI from sequence_id, which for pRESTO bulk output IS the UMI
+        # barcode -- but not for the other modalities:
+        #
+        #   10x   sequence_id is the contig name (<cell barcode>_contig_N).
+        #         Cell barcodes come from a fixed shared whitelist, so two 10x
+        #         samples collide on them routinely, and a collided cell
+        #         carrying the donor's genuinely shared clone gives an
+        #         identical sequence too -- the pair then looks like
+        #         contamination and drop_minor deletes real cross-tissue
+        #         evidence.
+        #   mAb   sequence_id is a plate well ID (SNU08_1A03). A cloned,
+        #         Sanger-read panel has no UMI and no library prep to hop
+        #         between, so there is nothing for this test to find; it has
+        #         never matched one in practice. Excluding it says so rather
+        #         than leaving a plate ID one collision away from deleting a
+        #         panel antibody.
+        #
+        # No UMI, no test.
+        # row_input_type(), not c.input_type: the batch default is only a
+        # fallback for rows that declare nothing, and a sheet may legitimately
+        # mix formats. Passing the batch value classified a single_cell row as
+        # bulk whenever the batch looked like fastq (so 10x went INTO the
+        # test, which is the data-loss path this gate exists to close), and
+        # classified every bulk row as 10x whenever the YAML said
+        # input_type: "10x" (so the test never ran at all).
+        modality = {
+            r["sample_id"]: _resolve_seq_type(r, row_input_type(r, c.input_type))
+            for r in (self._samplesheet_rows or [])
+        }
+        candidates = sorted(
+            p for d in c.data_dir().glob("annotate_*")
+            for p in d.glob("*/*_qc-pass.tsv")
+        )
+        paths, skipped = [], {}
+        for p in candidates:
+            # A sample absent from the sheet keeps the old behaviour (tested),
+            # since its directory is the only evidence available.
+            kind = modality.get(p.parent.name, "10x" if p.parent.parent.name == "annotate_10x" else "bulk")
+            if kind == "bulk":
+                paths.append(p)
+            else:
+                skipped.setdefault(kind, []).append(p.parent.name)
+        for kind, names in sorted(skipped.items()):
+            log.info(
+                "[contamination] skipping %d %s sample(s) (%s): sequence_id is "
+                "not a UMI there, so the (UMI, sequence) test cannot tell "
+                "contamination from genuine clone sharing",
+                len(names), kind, ", ".join(names),
+            )
+        if len(paths) < 2:
+            log.info("[contamination] fewer than 2 samples; nothing to compare")
+            return
+        if dry_run:
+            log.info("[contamination] (dry-run) would check %d samples", len(paths))
+            return
+
+        dfs = {p.parent.name: pd.read_csv(p, sep="\t", low_memory=False) for p in paths}
+        by_name = {p.parent.name: p for p in paths}
+
+        overlaps = check_cross_sample_contamination(dfs)
+        c.aux_dir().mkdir(parents=True, exist_ok=True)
+        report = c.aux_dir() / "cross_sample_contamination.csv"
+        overlaps.to_csv(report, index=False)
+
+        if overlaps.empty:
+            log.info("[contamination] none detected across %d samples", len(dfs))
+            return
+
+        worst = max(overlaps["pct_of_s1"].max(), overlaps["pct_of_s2"].max())
+        log.info("[contamination] %d sample pairs share molecules, worst %.2f%% "
+                 "-> %s", len(overlaps), worst, report)
+        if worst >= 1.0:
+            # Below a percent this is background carryover; at a percent it is
+            # enough to move a cross-sample comparison and wants a human.
+            log.warning("[contamination] %.2f%% of a sample is shared with "
+                        "another; inspect %s before trusting cross-sample "
+                        "comparisons", worst, report)
+
+        if c.contamination_action != "drop_minor":
+            return
+
+        cleaned, dropped = drop_contaminant_minor_copies(
+            dfs, min_ratio=c.contamination_min_ratio
+        )
+        if dropped.empty:
+            log.info("[contamination] no pair had a clear enough read-depth "
+                     "winner (min ratio %g); nothing removed", c.contamination_min_ratio)
+            return
+
+        dropped.to_csv(c.aux_dir() / "contamination_dropped.csv", index=False)
+
+        # Removing the rows from _qc-pass.tsv alone changes nothing: the bridge
+        # into tigger reads the per-chain splits (_qc-pass_heavy_pr.tsv and
+        # friends) that annotate wrote from the uncleaned table, so the rows
+        # survive into the analysis while the log claims they were removed.
+        # Drop the identified (UMI, sequence) pairs from every qc-pass file.
+        n_rows = 0
+        for name, df in cleaned.items():
+            gone = set(dfs[name].index) - set(df.index)
+            if not gone:
+                continue
+            key = dfs[name].loc[sorted(gone)].apply(
+                lambda r: f"{r['sequence_id']}|{r['sequence_alignment']}", axis=1
+            )
+            keys = set(key)
+            for path in sorted(by_name[name].parent.glob(f"{name}_qc-pass*.tsv")):
+                t = pd.read_csv(path, sep="\t", low_memory=False)
+                if t.empty or "sequence_id" not in t.columns:
+                    continue
+                mask = (
+                    t["sequence_id"].astype(str) + "|"
+                    + t["sequence_alignment"].astype(str)
+                ).isin(keys)
+                if mask.any():
+                    t[~mask].to_csv(path, sep="\t", index=False)
+                    n_rows += int(mask.sum())
+        log.info("[contamination] removed %d trace copies (%d rows across the "
+                 "qc-pass tables) -> %s", len(dropped), n_rows,
+                 c.aux_dir() / "contamination_dropped.csv")
 
     def _bridge_annotate_to_tigger(self) -> None:
         """After annotate: concat per-sample TSVs by subject, generate tigger input CSV."""
@@ -1062,7 +1571,10 @@ class BCRWorkflow:
                 # concat file directly (its v_call is what col_v_genotyped now
                 # points at, per __post_init__).
                 heavy = concat_dir / f"annotate_heavy_{subject_id}.tsv"
-            light = tigger_dir / f"tigger_light_{subject_id}.tsv"
+            # Same gate as heavy: with tigger off, a tigger_light_*.tsv on
+            # disk is a PREVIOUS run's output, not this one's.
+            light = (tigger_dir / f"tigger_light_{subject_id}.tsv" if c.run_tigger
+                     else concat_dir / f"annotate_light_{subject_id}.tsv")
             # Fallback: light from concat_by_subject (tigger only processes heavy)
             if not light.exists() and need_light:
                 light = concat_dir / f"annotate_light_{subject_id}.tsv"
@@ -1106,6 +1618,7 @@ class BCRWorkflow:
         c = self.config
         dtn_dir = c.data_dir() / "dtn_calc"
         concat_dir = c.data_dir() / "concat_by_subject"
+        tigger_dir = c.data_dir() / "tigger"
         heavy_light = c.clone_mode in ("hl", "propagate")
         out_suffix = "_groupByHL" if heavy_light else "_groupByHonly"
 
@@ -1117,10 +1630,28 @@ class BCRWorkflow:
             if dtn_file.exists():
                 vis_rows.append({"subj": subject_id})
                 row: dict = {"subj": subject_id, "path_dtn": str(dtn_dir)}
-                # For propagate mode: pass subject-level light chain path to infer_clone
+                # For propagate mode: pass subject-level light chain path to
+                # infer_clone. Prefer tigger's light output, exactly as the
+                # partition bridge does: create_germlines later reads both
+                # chains with col_v_genotyped ("v_call_genotyped"), a column
+                # only the tigger table carries, so handing over the pre-tigger
+                # concat left every light germline unbuildable and the light
+                # germ-pass file deleted as empty.
                 if c.clone_mode == "propagate":
-                    light = concat_dir / f"annotate_light_{subject_id}.tsv"
-                    if light.exists():
+                    # Gated on run_tigger like the heavy side. Without the
+                    # gate, a re-run in an existing run dir with tigger off
+                    # picked up the PREVIOUS run's tigger_light_*.tsv while
+                    # heavy came from this run's concat -- two tables of
+                    # different vintage, possibly a different IMGT release,
+                    # fed to the same clone call.
+                    light = None
+                    if c.run_tigger:
+                        cand = tigger_dir / f"tigger_light_{subject_id}.tsv"
+                        light = cand if cand.exists() else None
+                    if light is None:
+                        cand = concat_dir / f"annotate_light_{subject_id}.tsv"
+                        light = cand if cand.exists() else None
+                    if light is not None:
                         row["path_db_light"] = str(light)
                 clone_rows.append(row)
             else:
@@ -1593,6 +2124,13 @@ class BCRWorkflow:
             "-L", str(c._resolve(pp["ref_v"])),
             "-M", pp.get("coord", "illumina"),
             "-N", str(pp.get("cs_keep", "false")),
+            "--sample-workers", str(pp.get("sample_workers", 1)),
+            # bulk_abseq.py itself defaults to 17, so this was easy to miss:
+            # without forwarding it explicitly, a config that overrides
+            # mp_uidlen to something other than 17 is silently ignored and
+            # Read 2's UMI gets cut at the wrong position.
+            "--mp-uidlen", str(pp.get("mp_uidlen", 17)),
+            "--skip-existing", "true" if c.preprocess_skip_existing else "false",
         ]
         if pp.get("script_phix_removal"):
             cmd += ["-C", str(c._resolve(pp["script_phix_removal"]))]
@@ -1635,7 +2173,7 @@ class BCRWorkflow:
         # otherwise) — leaving this at annotate.py's "bcr" default silently
         # fails every TCR row ("TRAV..." doesn't start with "IG").
         chain_type = "bcr" if c.locus == "IG" else "tcr"
-        return [
+        cmd = [
             sys.executable, "-m", "repseq.cli.annotate",
             "--project-id", c.run_id,
             "--run-type", run_type,
@@ -1695,7 +2233,21 @@ class BCRWorkflow:
             "--strict-heavy", "true" if c.strict_heavy else "false",
             "--annotate-dual", "true" if c.annotate_dual else "false",
             "--skip-existing", "true" if c.annotate_skip_existing else "false",
+            "--cell-qc-method", c.cell_qc_method,
         ]
+        if c.cell_qc_method == "dominant_pair":
+            # Only forward thresholds that were actually configured; annotate
+            # leaves the rest to repseq.dominant_pair's own defaults.
+            for flag, val in [
+                ("--dp-ambient-ratio", c.dp_ambient_ratio),
+                ("--dp-ambient-abs-umi", c.dp_ambient_abs_umi),
+                ("--dp-doublet-ratio", c.dp_doublet_ratio),
+                ("--dp-recurrence-min-cells", c.dp_recurrence_min_cells),
+            ]:
+                if val is not None:
+                    cmd += [flag, str(val)]
+            cmd += ["--dp-drop-doublets", "true" if c.dp_drop_doublets else "false"]
+        return cmd
 
     def annotate(self, *, dry_run: bool = False) -> None:
         c = self.config
@@ -1843,6 +2395,82 @@ class BCRWorkflow:
                  "create_germlines, collapse_duplicates, mutation) are not "
                  "run for locus=TR: T cells do not somatically hypermutate.")
 
+    def _auto_disable_tigger_for_10x(self) -> None:
+        """Turn TIgGER off for an all-10x batch unless the config asked for it.
+
+        findNovelAlleles decides that a position's variation is polymorphism
+        rather than SHM by looking at many sequences carrying the same V call,
+        which is a bulk-AIRR-seq assumption. 10x gives a few hundred to a few
+        thousand heavy chains per subject; spread over ~50 functional IGHV
+        genes that is tens per gene, and the low-usage genes -- the ones IMGT
+        covers worst, and so the ones worth examining -- get single digits.
+        Sorted or antigen-enriched libraries make it worse by removing the
+        unmutated sequences the test rests on.
+
+        Running anyway is not an error, it just produces a thin genotype that
+        downstream steps then trust as if it were well-powered, so the default
+        is off and the run says so. An explicit run_tigger in the config wins:
+        a deep, unsorted 10x library is a real case, and this should not
+        silently overrule someone who knows their data.
+
+        Only an ALL-10x batch is switched. A mixed samplesheet still has the
+        bulk rows to genotype from, and those are what tigger would key on.
+        """
+        c = self.config
+        rows = self._samplesheet_rows or []
+        if not rows or c.locus == "TR" or not c.run_tigger:
+            return
+        # By modality, not by file format. An mAb panel arrives as a FASTA, so
+        # a 10x batch carrying one grouped as {"10x", "fasta"} and read as
+        # "mixed -- bulk supplies the depth", when what it actually has is 10x
+        # contigs plus a few hundred cloned, hypermutated panel antibodies.
+        grouped: dict[str, list] = {}
+        for r in rows:
+            kind = _resolve_seq_type(r, row_input_type(r, c.input_type))
+            grouped.setdefault(kind, []).append(r)
+        # A panel is a reference spike-in, not repertoire depth, so it does not
+        # make a batch "mixed" for this purpose.
+        kinds = {k for k in grouped if k.lower() != "mab"}
+        if kinds != {"10x"}:
+            if "10x" in kinds:
+                # Mixed batches keep tigger on, because the genotype is a fact
+                # about the DONOR, not about an assay: one genotype per subject
+                # is inferred from everything they contributed and applied to
+                # all of it, which is also what stops the 10x rows from
+                # reaching create_germlines with no v_call_genotyped (germline
+                # then comes out all-"N" and every SHM frequency is NaN).
+                #
+                # The composition is logged rather than turned into a
+                # threshold: row counts are a poor stand-in for depth -- one
+                # bulk sample is millions of reads and one 10x sample a few
+                # thousand cells -- and sequence counts do not exist yet at
+                # this point in the run. A batch that is mostly 10x with a
+                # token bulk sample is effectively a 10x genotype, and this
+                # line is what makes that visible.
+                log.info(
+                    "[tigger] mixed batch (%s): genotyping from all of them, "
+                    "since the genotype is per-subject. Bulk supplies the "
+                    "depth -- check that is what you have here.",
+                    ", ".join(f"{k}={len(v)} sample(s)" for k, v in sorted(grouped.items())),
+                )
+            return
+        if "run_tigger" in getattr(c, "_explicit_keys", frozenset()):
+            log.warning(
+                "[tigger] run_tigger is set for an all-10x batch. Novel-allele "
+                "inference assumes bulk per-V-gene depth that 10x contig "
+                "assembly rarely reaches; expect a thin genotype. Set "
+                "tigger_find_novel: false to genotype known alleles only."
+            )
+            return
+        c.run_tigger = False
+        c.__post_init__()   # re-apply the col_v_genotyped -> v_call redirect
+        log.info(
+            "[tigger] all-10x batch: skipping novel-allele inference and "
+            "genotyping (needs bulk per-V-gene depth). Downstream steps use "
+            "%s. Set run_tigger: true in the config to force it.",
+            c.col_v_genotyped,
+        )
+
     def tigger(self, *, dry_run: bool = False) -> None:
         c = self.config
         if c.locus == "TR":
@@ -1870,7 +2498,11 @@ class BCRWorkflow:
             "--heavyLight",
             "TRUE" if c.clone_mode in ("hl", "propagate") else "FALSE",
             "--findUnmutated",
-            "FALSE",
+            "TRUE" if c.tigger_find_unmutated else "FALSE",
+            "--genotypeMethod", c.tigger_genotype_method,
+            "--findNovel", "TRUE" if c.tigger_find_novel else "FALSE",
+            "--germlineMin", str(c.tigger_novel_germline_min),
+            "--minSeqsNovel", str(c.tigger_novel_min_seqs),
         ]
         self._run_cmd(cmd, dry_run=dry_run)
 
@@ -1990,6 +2622,75 @@ class BCRWorkflow:
         ]
         self._run_cmd(cmd, dry_run=dry_run)
 
+    def _germline_v_reference(self) -> Path:
+        """V germlines that create_germlines should build against.
+
+        When genotyping ran it may have written names the stock reference does
+        not carry -- a novel allele it inferred, or the D-paralog form of an
+        allele -- and a germline cannot be built for a name that is not there.
+        tigger solves this by handing downstream the *sequences* rather than
+        names (genotypeFasta), and this is that file: the reference plus
+        anything genotyping added.
+
+        Falls back to the stock reference when tigger did not run or the file is
+        absent, so nothing depends on the optional step having happened.
+        """
+        c = self.config
+        stock = c.imgt_root() / c.imgt_v_concat
+        if not c.run_tigger:
+            return stock
+        mode = "heavy"
+        # Exclude the merged file this function writes, or a re-run folds its
+        # own previous output back in as though it were another subject.
+        candidates = sorted(
+            f for f in (c.data_dir() / "tigger").glob(f"genotype_v_{mode}_*.fasta")
+            if f.name != f"genotype_v_{mode}_merged.fasta"
+        )
+        if not candidates:
+            log.warning(
+                "[create_germlines] no genotype V FASTA from tigger; using %s. "
+                "A novel or renamed allele would have no germline here.", stock.name,
+            )
+            return stock
+        if len(candidates) == 1:
+            log.info("[create_germlines] V germlines from %s", candidates[0].name)
+            return candidates[0]
+
+        # create_germlines runs once for every subject in subj_info, but takes a
+        # single V reference. Handing it one subject's file would leave every
+        # other subject's novel alleles without a germline, dropping their rows
+        # -- the very failure this function exists to prevent. Merge instead:
+        # a novel allele's name encodes its gene and substitutions, so the same
+        # name from two subjects is the same sequence, and the reference part is
+        # identical across files.
+        from repseq.tigger import _load_imgt_references, write_genotype_fasta
+
+        merged: dict[str, str] = {}
+        conflicts: set[str] = set()
+        for path in candidates:
+            for name, seq in _load_imgt_references(path).items():
+                if name in merged and merged[name] != seq:
+                    conflicts.add(name)
+                merged[name] = seq
+        if conflicts:
+            # A reference-integrity error, not a warning-worthy one: silently
+            # picking "the last subject's sequence" would use the WRONG
+            # germline for every OTHER subject calling that allele name, with
+            # nothing in their output to show it happened.
+            raise ValueError(
+                f"[create_germlines] {len(conflicts)} allele name(s) differ "
+                f"between subjects' genotype FASTAs: {sorted(conflicts)[:5]}"
+                f"{' (+more)' if len(conflicts) > 5 else ''}. The same allele "
+                f"name must mean the same sequence across every subject -- "
+                f"this usually means two subjects' novel-allele inference "
+                f"produced conflicting sequences under the same inferred name."
+            )
+        out = c.data_dir() / "tigger" / f"genotype_v_{mode}_merged.fasta"
+        write_genotype_fasta(out, merged)
+        log.info("[create_germlines] V germlines from %d subject files -> %s",
+                 len(candidates), out.name)
+        return out
+
     def create_germlines(self, *, dry_run: bool = False) -> None:
         c = self.config
         if c.locus == "TR":
@@ -2012,7 +2713,7 @@ class BCRWorkflow:
             sys.executable, "-m", "repseq.cli.create_germlines",
             "-A", str(c.aux_dir() / "subj_info_createGermlines.csv"),
             "-B", str(create_dir),
-            "-C", str(c.imgt_root() / c.imgt_v_concat),
+            "-C", str(self._germline_v_reference()),
             "-D", str(c.imgt_root() / c.imgt_d_concat),
             "-E", str(c.imgt_root() / c.imgt_j_concat),
             "-G", c.col_seq_alignment,
@@ -2099,6 +2800,75 @@ class BCRWorkflow:
             "--nproc", str(c.nproc),
         ]
         self._run_cmd(cmd, dry_run=dry_run)
+
+    def clone_report(self, *, dry_run: bool = False) -> None:
+        """Figures and compartment-sharing tables, per subject.
+
+        Reporting, not analysis: it reads combine_mutation's output and writes
+        alongside it, so re-running it never changes a clone call. Skipped
+        unless clone_report is set, and skipped for TR, where the honeycomb's
+        GC/MBC/PC compartments have no meaning.
+        """
+        c = self.config
+        if not c.clone_report:
+            return
+        if c.locus == "TR":
+            log.info("[clone_report] skipped for locus=TR")
+            return
+
+        combined_dir = c.data_dir() / "combined"
+        report_root = c.run_root() / "report"
+        # Heavy only: the honeycombs and circos are built on heavy-chain
+        # clones, and a light table would silently produce a second, different
+        # set of figures under the same names.
+        # What combine_mutation wrote in THIS run, not whatever is on disk.
+        # combine_mutation deliberately ignores per-subject files an earlier,
+        # differently-configured run left behind, and then returns early
+        # writing nothing -- at which point globbing the directory hands
+        # clone_report the PREVIOUS run's table and it reports on that,
+        # silently, under this run's name.
+        written = [p for p in getattr(self, "_combined_written", [])
+                   if p.name.startswith("mu_freq_heavy")]
+        if dry_run:
+            # Nothing is written in a dry run, so "this run wrote no table" is
+            # always true here and says nothing. Preview against the file on
+            # disk, which is what a real run would produce.
+            sources = sorted(combined_dir.glob("mu_freq_heavy_all_subjects.csv"))
+        elif written:
+            sources = sorted(set(written))
+        elif "combine_mutation" in (getattr(self, "_skipped_steps", None) or ()):
+            # --start-from clone_report never ran combine_mutation, so the
+            # file on disk is the intended input.
+            sources = sorted(combined_dir.glob("mu_freq_heavy_all_subjects.csv"))
+        else:
+            sources = []
+        if not sources:
+            log.warning(
+                "[clone_report] combine_mutation wrote no heavy table in this run; "
+                "skipping rather than reporting on whatever is in %s from an "
+                "earlier one", combined_dir)
+            return
+
+        import pandas as pd
+
+        for src in sources:
+            subjects = (pd.read_csv(src, usecols=["subject_id"], dtype=str)["subject_id"]
+                        .dropna().unique())
+            for subject in subjects:
+                out = report_root / str(subject)
+                cmd = [
+                    sys.executable, "-m", "repseq.cli.clone_report",
+                    "-i", str(src), "-o", str(out), "--subject", str(subject),
+                    "--scopes", c.clone_report_scopes,
+                    "--formats", c.clone_report_formats,
+                    "--circos-split", c.clone_report_circos_split,
+                    "--span-mode", c.clone_report_span_mode,
+                ]
+                if c.clone_report_mab_decision:
+                    cmd += ["--mab-decision", str(c._resolve(c.clone_report_mab_decision))]
+                if c.clone_report_copy_table:
+                    cmd += ["--copy-table"]
+                self._run_cmd(cmd, dry_run=dry_run)
 
     def combine_mutation(self, *, dry_run: bool = False) -> None:
         """Concatenate every subject's mu_freq_*.tsv into one combined table.
@@ -2253,6 +3023,7 @@ class BCRWorkflow:
 
             out_path = combined_dir / f"mu_freq_{chain}_all_subjects.csv"
             combined.to_csv(out_path, index=False)
+            self._combined_written.append(out_path)
             log.info("[combine_mutation] chain=%s: %d subjects, %d rows -> %s",
                      chain, len(dfs), len(combined), out_path)
             # A subject that silently lost this chain upstream is invisible in
@@ -2365,6 +3136,7 @@ def main(argv: Iterable[str] | None = None) -> None:
     if args.input_type is not None:
         cfg.input_type = args.input_type
 
+    cfg.validate()
     workflow = BCRWorkflow(cfg)
     workflow.run(
         dry_run=args.dry_run,

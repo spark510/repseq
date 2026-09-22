@@ -368,6 +368,7 @@ def build_databases(
     release: str,
     species_dir: str = "Homo_sapiens",
     locus_dir: str = "IG",
+    skip_c_region: bool = False,
 ) -> None:
     """Build IgBLAST databases and ref_germline structure."""
     log(f"[2/3] Building IgBLAST databases and references...")
@@ -382,8 +383,14 @@ def build_databases(
     conda = _conda_prefix()
     igblast_share = conda / "share" / "igblast" if conda else None
 
-    # Directory structure
-    igblast_db = output_dir / "igblast_db"
+    # Directory structure. igblast_db is named per release -- it used to be a
+    # single "igblast_db" folder shared by every release, so installing a new
+    # one silently overwrote the V/D/J BLAST databases a config pinned to an
+    # older release was still using, while its ref_germline (already
+    # release-namespaced) stayed put. That desync is exactly what produces a
+    # germline that no longer matches its own sequence_alignment. See
+    # create_igblast_latest_symlink for the "latest" alias this still allows.
+    igblast_db = output_dir / f"igblast_db_{release_code(release)}"
     db_dir = igblast_db / "database"
     bin_dir = igblast_db / "bin"
     imgt_root = output_dir / "ref_germline" / "imgt_select" / release / species_dir / locus_dir
@@ -438,15 +445,33 @@ def build_databases(
             log(f"    WARNING: no gapped sequences for {segment}; "
                 "Change-O MakeDb.py will fail")
 
-    # C-region DB
-    _setup_c_region(db_dir, igblast_share)
+    # C-region DB (used by isotype assignment). Required by default: a
+    # failure here otherwise resurfaces much later as an opaque "BLAST DB
+    # not found" in the isotype step. Pass skip_c_region=True (CLI:
+    # --skip-c-region) if isotype calling isn't needed for this setup.
+    if skip_c_region:
+        log("    C-region DB: skipped (--skip-c-region); isotype assignment "
+            "will not work until this is installed.")
+    else:
+        _setup_c_region(db_dir, igblast_share)
 
     log(f"    IgBLAST DB: {igblast_db}")
     log(f"    References: {imgt_root}")
 
 
+class CRegionSetupError(RuntimeError):
+    """The C-region (isotype) BLAST DB could not be installed."""
+
+
 def _setup_c_region(db_dir: Path, igblast_share: Path | None) -> None:
-    """Copy or download ncbi_human_c_genes database."""
+    """Copy or download ncbi_human_c_genes database.
+
+    Raises:
+        CRegionSetupError: neither the conda copy nor the NCBI download
+            produced a usable BLAST DB. Letting this be silent here means
+            the isotype step fails much later with an opaque "BLAST DB not
+            found", far from the actual cause.
+    """
     # Try conda igblast share first
     if igblast_share:
         c_src = igblast_share / "database"
@@ -457,17 +482,24 @@ def _setup_c_region(db_dir: Path, igblast_share: Path | None) -> None:
             log(f"    C-region DB: copied from conda ({len(c_files)} files)")
             return
 
-    # Try downloading
+    # Fall back to downloading from NCBI
+    import tarfile, io
     c_url = "https://ftp.ncbi.nlm.nih.gov/blast/executables/igblast/release/database/ncbi_human_c_genes.tar"
+    log("    C-region DB: downloading from NCBI...")
     try:
-        import tarfile, io
-        log("    C-region DB: downloading from NCBI...")
         data = urlopen(c_url, timeout=30).read()
         with tarfile.open(fileobj=io.BytesIO(data)) as tf:
             tf.extractall(path=str(db_dir))
-        log("    C-region DB: downloaded and extracted")
-    except Exception as e:
-        log(f"    WARNING: C-region DB download failed ({e})")
+    except (URLError, OSError, tarfile.TarError) as e:
+        raise CRegionSetupError(f"C-region DB download/extract failed: {e}") from e
+
+    installed = list(db_dir.glob("ncbi_human_c_genes*"))
+    if not installed:
+        raise CRegionSetupError(
+            "C-region DB download reported success but no "
+            "ncbi_human_c_genes* files exist in the database directory "
+            "afterwards -- the archive layout may have changed.")
+    log(f"    C-region DB: downloaded and extracted ({len(installed)} files)")
 
 
 def _symlink(src: Path, dst: Path) -> None:
@@ -528,6 +560,32 @@ def create_latest_symlink(output_dir: Path, release: str) -> None:
     log(f"    {latest} -> {newest}")
 
 
+def create_igblast_latest_symlink(output_dir: Path) -> None:
+    """Point 'igblast_db_latest' at the newest installed igblast_db_<release>.
+
+    Mirrors create_latest_symlink for the per-release igblast_db_* directories
+    build_databases now writes. A pipeline_config can pin a specific release
+    via igblast_dirname: "igblast_db_<release>" for reproducibility, or track
+    whichever is newest via igblast_dirname: "igblast_db_latest" -- neither
+    ever overwrites another release's BLAST database the way the old shared
+    "igblast_db" folder did.
+    """
+    candidates = [
+        d for d in output_dir.glob("igblast_db_*")
+        if d.is_dir() and not d.is_symlink() and d.name != "igblast_db_latest"
+        and release_sort_key(d.name[len("igblast_db_"):]) != (-1, -1)
+    ]
+    if not candidates:
+        return
+    newest = max(candidates, key=lambda d: release_sort_key(d.name[len("igblast_db_"):]))
+
+    latest = output_dir / "igblast_db_latest"
+    if latest.is_symlink() or latest.exists():
+        latest.unlink()
+    latest.symlink_to(newest.name)  # relative symlink
+    log(f"    {latest} -> {newest.name}")
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -553,6 +611,10 @@ def main() -> None:
     parser.add_argument("--list-releases", action="store_true",
                         help="List IMGT releases available for download and exit")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--skip-c-region", action="store_true",
+                        help="Skip the C-region (isotype) BLAST DB instead of "
+                             "aborting setup if it can't be installed. Isotype "
+                             "assignment will not work until it's installed later.")
     args = parser.parse_args()
 
     imgtdb = Path(args.imgtdb)
@@ -604,13 +666,17 @@ def main() -> None:
         release=release,
         species_dir=SPECIES_MAP.get(args.species, args.species),
         locus_dir=args.locus,
+        skip_c_region=args.skip_c_region,
     )
 
-    # Step 3: latest symlink
+    # Step 3: latest symlinks (ref_germline release, and its igblast_db_*)
     create_latest_symlink(output, release)
+    create_igblast_latest_symlink(output)
 
     log(f"\nSetup complete!")
     log(f"  Use imgt_release: \"{release}\" or \"latest\" in pipeline_config.yml")
+    log(f"  Use igblast_dirname: \"igblast_db_{release_code(release)}\" or "
+        f"\"igblast_db_latest\" in pipeline_config.yml")
 
 
 if __name__ == "__main__":

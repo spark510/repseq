@@ -1,0 +1,45 @@
+# Same as pipeline_config_snu08_adto_mab.yml, against IMGT 202631-1 (current)
+# instead of the archived 202518-3 that the completed snu08_adto_mab run
+# used. Same samplesheet (paths fixed to point at data/HN00282615/, where the
+# raw FASTQ actually live now -- the old adto_bulk_bcr/ copies were moved
+# there since the original run completed).
+
+run_id: "snu08_adto_mab_latest"
+run_type: "bulk"
+dataset_root: "/home/scpark/repseq/output"
+
+conda_env: "repseq"
+
+samplesheet: "/home/scpark/repseq/data/adto_bulk_bcr/samplesheet_SNU08_adto_bulk_mab.csv"
+input_type: "fastq"
+
+igblast_dirname: "igblast_db_202631-1"
+imgt_release: "IMGT_vquest_release202631-1"
+species: "Homo_sapiens"
+locus: "IG"
+organism: "human"
+seqtype: "Ig"
+imgt_v: "imgt_human_ig_v"
+imgt_d: "imgt_human_ig_d"
+imgt_j: "imgt_human_ig_j"
+
+run_igblast: true
+annotate_c: false
+clone_threshold: "0.15"
+heavy_segment_limits: "19,312"
+nproc: 4
+
+run_collapse: true
+run_tigger: true
+
+preprocess:
+  protocol: "abseq"
+  sample_workers: 3
+  primer_r1: "/home/scpark/repseq/protocols/AbSeq/AbSeq_R1_Human_IG_Primers.fasta"
+  primer_r2: "/home/scpark/repseq/protocols/AbSeq/AbSeq_R2_TS.fasta"
+  path_ic:   "/home/scpark/repseq/protocols/AbSeq/AbSeq_Human_IG_InternalCRegion.fasta"
+  ref_v:     "/home/scpark/repseq/output/ref_germline/imgt_select/IMGT_vquest_release202631-1/Homo_sapiens/IG/concat_no_dup_V.fasta"
+  mp_uidlen: 17
+  run_phix_removal: "false"
+  phix_exists: "false"
+  coord: "illumina"

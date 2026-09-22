@@ -15,7 +15,13 @@ from pathlib import Path
 
 import pandas as pd
 
-from repseq.germline import build_germline, read_germline_fastas
+from repseq.germline import (
+    build_germline, read_germline_fastas, gap_v_alignment, has_imgt_gaps,
+    _first_allele,
+)
+from repseq.utils import (
+    safe_float as _safe_float, safe_int as _safe_int, write_or_remove_output,
+)
 
 log = logging.getLogger("repseq")
 
@@ -177,24 +183,55 @@ def _parse_igblast_fmt7_blocks(handle) -> list[dict]:
 
         # Parse rearrangement summary
         if section == "rearrangement":
-            parts = line.split("\t")
-            for i, field in enumerate(_REARRANGE_FIELDS):
-                if i < len(parts):
-                    current[field] = parts[i].strip()
+            parts = [p.strip() for p in line.split("\t")]
+            # The number of gene columns differs by locus: heavy chains have a D
+            # column (V, D, J, ...) but light chains do not (V, J, ...). Locate
+            # the chain-type token (VH/VK/VL/VB/VA/VG/VD) and assign V/[D]/J from
+            # the columns before it, so light chains don't shift J into D.
+            chain_idx = next(
+                (i for i, p in enumerate(parts) if re.fullmatch(r"V[HKLABGD]", p)),
+                None,
+            )
+            if chain_idx is not None:
+                genes = parts[:chain_idx]
+                if len(genes) >= 3:
+                    current["v_call"], current["d_call"], current["j_call"] = genes[0], genes[1], genes[2]
+                elif len(genes) == 2:
+                    current["v_call"], current["j_call"] = genes[0], genes[1]
+                elif len(genes) == 1:
+                    current["v_call"] = genes[0]
+                current["chain_type"] = parts[chain_idx]
+                tail_fields = ["stop_codon", "vj_frame", "productive", "strand"]
+                for name, val in zip(tail_fields, parts[chain_idx + 1:]):
+                    current[name] = val
+            else:
+                # Fallback: positional mapping (no recognizable chain-type token).
+                for i, field in enumerate(_REARRANGE_FIELDS):
+                    if i < len(parts):
+                        current[field] = parts[i]
             # Normalize productive
             prod = current.get("productive", "").strip()
             if prod.lower() in ("yes", "true", "t"):
                 current["productive"] = "T"
             elif prod.lower() in ("no", "false", "f"):
                 current["productive"] = "F"
-            # Locus from chain_type
-            ct = current.get("chain_type", "")
-            if ct.startswith("V"):
-                current["locus"] = "IGH" if ct == "VH" else ("IGK" if ct == "VK" else "IGL")
-            elif ct.startswith("V") and "TR" in current.get("v_call", ""):
-                m = re.match(r"(TR[ABGD])", current.get("v_call", ""))
+            # Locus: derive from the gene calls (robust for both IG and TR).
+            # The first 3 characters of an IMGT gene name encode the locus:
+            # IGH/IGK/IGL (B cell) or TRA/TRB/TRG/TRD (T cell). Fall back to
+            # IgBLAST chain_type only if no gene call is present.
+            locus = None
+            for seg in ("v_call", "j_call", "d_call", "c_call"):
+                gene = current.get(seg, "")
+                m = re.match(r"(IG[HKL]|TR[ABGD])", str(gene))
                 if m:
-                    current["locus"] = m.group(1)
+                    locus = m.group(1)
+                    break
+            if locus is None:
+                ct = current.get("chain_type", "")
+                if ct.startswith("V"):
+                    locus = "IGH" if ct == "VH" else ("IGK" if ct == "VK" else "IGL")
+            if locus is not None:
+                current["locus"] = locus
             section = None
             continue
 
@@ -237,6 +274,10 @@ def _parse_igblast_fmt7_blocks(handle) -> list[dict]:
                 region_name = parts[0].strip()
                 nt_seq = parts[1].strip() if len(parts) > 1 else ""
                 current["subregions"][region_name] = nt_seq
+                # Capture CDR3 query coordinates to derive the IMGT junction.
+                if region_name.upper() == "CDR3" and len(parts) >= 5:
+                    current["cdr3_start"] = parts[3].strip()
+                    current["cdr3_end"] = parts[4].strip()
             continue
 
         # Parse hit table
@@ -277,18 +318,6 @@ def _parse_igblast_fmt7_blocks(handle) -> list[dict]:
     return records
 
 
-def _safe_int(val, default=0) -> int:
-    try:
-        return int(val)
-    except (TypeError, ValueError):
-        return default
-
-
-def _safe_float(val, default=0.0) -> float:
-    try:
-        return float(val)
-    except (TypeError, ValueError):
-        return default
 
 
 def _best_hit(hits: list[dict], segment: str) -> dict | None:
@@ -297,6 +326,53 @@ def _best_hit(hits: list[dict], segment: str) -> dict | None:
         if h["segment"].upper() == segment.upper():
             return h
     return None
+
+
+def _build_imgt_sequence_alignment(
+    row: dict,
+    v_hit: dict | None,
+    j_hit: dict | None,
+    orig_seq: str,
+    references: dict[str, str],
+) -> str:
+    """Reconstruct an IMGT-gapped sequence_alignment for a format-7 record.
+
+    sequence_alignment = gapV(V query) + observed V(D)J remainder (NP1/D/NP2/J).
+    Returns "" to signal "use fallback". Warns once per indel/edge case.
+    """
+    if not v_hit or "qseq" not in v_hit:
+        return ""
+    qseq = str(v_hit.get("qseq", ""))
+    sseq = str(v_hit.get("sseq", ""))
+    vgene = _first_allele(row.get("v_call"))
+    if vgene is None or vgene not in references:
+        return row.get("sequence_alignment", "") or ""
+    vref = references[vgene]
+    if not has_imgt_gaps(vref) or not qseq or not sseq:
+        # Ungapped reference (or no alignment strings): nothing to gap.
+        return row.get("sequence_alignment", "") or ""
+
+    v_germ_start = _safe_int(v_hit.get("s_start"), 1)
+    # gap_v_alignment handles indels: insertions (sseq '-') are dropped,
+    # deletions (qseq '-') are kept as '-' at the germline position. It emits
+    # from absolute IMGT position 1, padding leading uncovered positions with
+    # '.', so all records share IMGT numbering (Change-O convention).
+    gapped_v = gap_v_alignment(qseq, sseq, v_germ_start, vref)
+    # AIRR/Change-O convention: V germline coordinates count GAPPED alignment
+    # columns. Start is 1 (absolute IMGT numbering) and end is the gapped V
+    # length (= ungapped end + inserted IMGT gaps), so v_germline_end indexes the
+    # germline_alignment directly and stays interoperable with Change-O output.
+    row["v_germline_start"] = 1
+    row["v_germline_end"] = len(gapped_v)
+
+    # Observed remainder: from end of V query through end of J query.
+    v_q_end = _safe_int(v_hit.get("q_end"), 0)
+    if j_hit is not None:
+        j_q_end = _safe_int(j_hit.get("q_end"), 0)
+        rest = orig_seq[v_q_end:j_q_end] if j_q_end > v_q_end else orig_seq[v_q_end:]
+    else:
+        rest = orig_seq[v_q_end:]
+    return gapped_v + rest
 
 
 def _fmt7_record_to_airr(
@@ -342,7 +418,9 @@ def _fmt7_record_to_airr(
         row["v_identity"] = v_hit["identity"]
         row["v_score"] = v_hit.get("bit_score", "")
         row["v_support"] = v_hit.get("evalue", "")
-        # Build sequence_alignment from query alignment in hit
+        # sequence_alignment is reconstructed below (IMGT-gapped V + V(D)J rest)
+        # once all segment positions are known. Keep the raw V query as a
+        # provisional value / fallback.
         if "qseq" in v_hit:
             row["sequence_alignment"] = v_hit["qseq"]
     else:
@@ -388,11 +466,29 @@ def _fmt7_record_to_airr(
     else:
         row["np2_length"] = 0
 
-    # Junction length
+    # Junction = IMGT junction (codon 104 Cys .. codon 118 Trp/Phe) = CDR3 plus
+    # the conserved flanking codon on each side. Change-O derives this from the
+    # IMGT alignment; equivalently it is the 3 nt before and after CDR3 in the
+    # query. Overrides the small V-(D)-J junction fragment parsed above.
+    cdr3_s = _safe_int(rec.get("cdr3_start"), 0)
+    cdr3_e = _safe_int(rec.get("cdr3_end"), 0)
+    if cdr3_s > 3 and cdr3_e >= cdr3_s and orig_seq:
+        junc = orig_seq[cdr3_s - 1 - 3: cdr3_e + 3]
+        row["junction"] = junc
+        from repseq.mutation import translate_sequence
+        row["junction_aa"] = translate_sequence(junc)
     junc = row.get("junction", "")
     row["junction_length"] = len(junc) if junc else ""
 
-    # Sequence alignment: if we don't have it from qseq, use original sequence
+    # --- IMGT-gapped sequence_alignment (Change-O gapV) ---
+    # Build sequence_alignment = IMGT-gapped V query + the observed V(D)J rest
+    # (NP1/D/NP2/J), so it is column-aligned with the gapped germline produced by
+    # build_germline. Requires: a V hit with a query alignment, the V allele in
+    # the IMGT-gapped references, and no alignment indels in the V segment.
+    # Falls back to the raw query (and warns) when those don't hold.
+    row["sequence_alignment"] = _build_imgt_sequence_alignment(
+        row, v_hit, j_hit, orig_seq, references
+    )
     if not row["sequence_alignment"] and orig_seq:
         row["sequence_alignment"] = orig_seq
 
@@ -424,6 +520,76 @@ def _parse_igblast_airr(airr_path: str | Path, seq_dict: dict[str, str]) -> list
 # ---------------------------------------------------------------------------
 # Validation
 # ---------------------------------------------------------------------------
+
+# pRESTO writes its C-region call as a primer name, not an AIRR gene name:
+# "Human-IGHG-InternalC", "Human-IGKC-IGKJ-InternalC", "Human-IGLC1-InternalC".
+# Take the first immunoglobulin/TCR constant token out of it.
+# Match only real CONSTANT genes, never a V/D/J one.
+#
+# A looser "IG[HKL]<optional letter>" pattern also matches IGKJ (as a bare
+# "IGK"), and pRESTO primer names do contain J segments -- the kappa probe is
+# "Human-IGKC-IGKJ-InternalC". That version happened to return IGKC only
+# because re.search takes the leftmost match and IGKC is written first; a probe
+# named the other way round would have put a J gene into c_call. Enumerating
+# the constant isotypes removes the dependence on name order.
+#   heavy  IGHM, IGHE, IGHD, IGHG(1-4), IGHA(1-2)
+#   kappa  IGKC
+#   lambda IGLC, IGLC1..7
+#   TCR    TRAC/TRBC/TRGC/TRDC (+ digits)
+#
+# IGHD is the one genuinely ambiguous name in IMGT: it is both the IgD constant
+# gene and the prefix of every D (diversity) segment. They are told apart by the
+# digit -- the constant gene is bare "IGHD", D segments are always numbered
+# ("IGHD3-10"). Hence the negative lookahead, without which a D call parses as
+# an isotype. Subclass digits are allowed only where subclasses exist (G1-4,
+# A1-2), so "IGHM2" cannot be invented either.
+_C_GENE_RE = re.compile(
+    r"(IGH(?:D(?![0-9])|[ME]|G[1-4]?|A[12]?)|IGKC|IGLC[0-9]*|TR[ABGD]C[0-9]*)"
+)
+
+
+def _c_gene_from_presto(value) -> str:
+    """'Human-IGHG-InternalC' -> 'IGHG'. Empty string when nothing matches."""
+    if not value:
+        return ""
+    s = str(value)
+    if s in ("nan", "None", "NA"):
+        return ""
+    m = _C_GENE_RE.search(s)
+    return m.group(1) if m else ""
+
+
+def _fill_c_call_from_presto(records: list[dict]) -> int:
+    """Populate empty ``c_call`` from pRESTO's CREGION (else PRCONS) annotation.
+
+    Bulk template-switch protocols (AbSeq) carry no isotype on Read 2, so the
+    C-region identity is recovered by pRESTO -- MaskPrimers against the internal
+    C region (``cregion``), with the Read 1 C-primer identity (``prcons``) as a
+    weaker fallback. Both survive into the table as their own columns, but
+    nothing used to copy them into ``c_call``, which is the AIRR field every
+    downstream consumer reads. The result was a run with complete isotype
+    information and an entirely empty ``c_call``: on a real 48k-sequence tonsil
+    run, cregion held IGHG/IGHA/IGHM/IGHD for 100% of rows while c_call was NaN
+    for all 48,456.
+
+    ``cregion`` is preferred over ``prcons`` because it is matched internal to
+    the constant region after assembly, whereas ``prcons`` is just which
+    multiplexed Read 1 primer bound. An existing ``c_call`` (10x merge, or the
+    blastn C alignment) is never overwritten.
+
+    Returns the number of records filled.
+    """
+    n = 0
+    for rec in records:
+        cur = str(rec.get("c_call", "") or "")
+        if cur and cur not in ("nan", "None", "NA"):
+            continue
+        call = _c_gene_from_presto(rec.get("cregion")) or _c_gene_from_presto(rec.get("prcons"))
+        if call:
+            rec["c_call"] = call
+            n += 1
+    return n
+
 
 def _validate_strict(rec: dict) -> bool:
     """Strict validation: V+J calls, productive status, alignment, junction."""
@@ -564,13 +730,31 @@ def make_db(
 
     log.info("MakeDb: %d records parsed", len(records))
 
-    # Add germline alignment
+    # Add germline alignment.
+    # IgBLAST AIRR output (-outfmt 19) already provides an IMGT-gapped
+    # germline_alignment, exactly like Change-O MakeDb. Preserve it rather than
+    # recomputing (which would discard the authoritative aligner output and can
+    # fail on gapped references). Only reconstruct when it is missing/empty
+    # (e.g. the format-7 path).
+    n_germ_fail = 0
     for rec in records:
+        existing = str(rec.get("germline_alignment", "") or "")
+        if existing and existing not in ("nan", "None", "NA"):
+            continue
         germlines, _ = build_germline(rec, references)
         if germlines:
             rec["germline_alignment"] = germlines["full"]
         else:
             rec["germline_alignment"] = ""
+            n_germ_fail += 1
+    if n_germ_fail:
+        log.warning(
+            "MakeDb: %d/%d records could not get a germline_alignment "
+            "(missing reference allele or V/D/J alignment length mismatch); "
+            "germline_alignment left empty. If using format-7 input with "
+            "IMGT-gapped references, prefer IgBLAST AIRR output (-outfmt 19).",
+            n_germ_fail, len(records),
+        )
 
     # Add Cell Ranger annotations
     if annotations:
@@ -579,8 +763,20 @@ def make_db(
             if sid in annotations:
                 rec.update(annotations[sid])
 
+    # Fill c_call from the pRESTO C-region annotation when nothing else set it.
+    n_c_from_presto = _fill_c_call_from_presto(records)
+    if n_c_from_presto:
+        log.info("MakeDb: filled c_call for %d record(s) from the pRESTO "
+                 "CREGION/PRCONS header annotation", n_c_from_presto)
+
     # Validate and split pass/fail
-    validator = _VALIDATORS.get(validate, _validate_strict)
+    if validate not in _VALIDATORS:
+        raise ValueError(
+            f"make_db: unknown validate={validate!r}; valid options are "
+            f"{sorted(_VALIDATORS)}. An unrecognized value used to silently "
+            f"fall back to 'strict'."
+        )
+    validator = _VALIDATORS[validate]
     pass_recs = [r for r in records if validator(r)]
     fail_recs = [r for r in records if not validator(r)]
 
@@ -600,28 +796,28 @@ def make_db(
     out_dir_p.mkdir(parents=True, exist_ok=True)
     stem = out_name or aligner_path.stem
 
-    result: dict[str, str | None] = {"pass": None, "fail": None}
-
+    # write_or_remove_output, not a plain "if recs: write": a rerun that now
+    # produces zero pass (or fail) records must not leave the PREVIOUS run's
+    # file sitting at this same deterministic path -- a downstream step
+    # reading it (by fixed path or glob) would mistake stale results for
+    # this run's.
+    pass_df = None
     if pass_recs:
         pass_df = pd.DataFrame(pass_recs)
-        # Reorder columns
         cols = [c for c in out_fields if c in pass_df.columns]
         extra_cols = [c for c in pass_df.columns if c not in cols]
         pass_df = pass_df[cols + extra_cols]
-        p = out_dir_p / f"{stem}_db-pass.tsv"
-        pass_df.to_csv(p, sep="\t", index=False)
-        result["pass"] = str(p)
+    pass_path = write_or_remove_output(pass_df, out_dir_p / f"{stem}_db-pass.tsv")
 
+    fail_df = None
     if fail_recs:
         fail_df = pd.DataFrame(fail_recs)
         cols = [c for c in out_fields if c in fail_df.columns]
         extra_cols = [c for c in fail_df.columns if c not in cols]
         fail_df = fail_df[cols + extra_cols]
-        p = out_dir_p / f"{stem}_db-fail.tsv"
-        fail_df.to_csv(p, sep="\t", index=False)
-        result["fail"] = str(p)
+    fail_path = write_or_remove_output(fail_df, out_dir_p / f"{stem}_db-fail.tsv")
 
-    return result
+    return {"pass": pass_path, "fail": fail_path}
 
 
 def _detect_airr_format(path: Path) -> bool:

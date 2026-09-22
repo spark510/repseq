@@ -32,6 +32,8 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    logging.basicConfig(format="%(asctime)s %(levelname)-7s %(message)s",
+                        datefmt="%H:%M:%S", level=logging.INFO)
     args = parse_args()
     path_work = Path(args.pathWork)
     path_work.mkdir(parents=True, exist_ok=True)

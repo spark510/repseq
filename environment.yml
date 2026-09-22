@@ -16,4 +16,5 @@ dependencies:
   - changeo
   - mmseqs2
   - igphyml
+  - biopython
   - setuptools

@@ -1,0 +1,8 @@
+sample_id,filename_R1,filename_R2,filename,subject_id,species,tissue,celltype,cell_subset,pcr_target_locus,single_cell,sex,age,biomaterial_provider,collection_time_point_relative,seq_type
+SNU10-Ad_GC,/home/scpark/repseq/data/HN00270958/SNU10-Ad-GC_1.fastq.gz,/home/scpark/repseq/data/HN00270958/SNU10-Ad-GC_2.fastq.gz,,SNU10,Homo_sapiens,adenoid,GC,germinal center B cell,IG,FALSE,,,SNUH,,
+SNU10-Ad_MBC,/home/scpark/repseq/data/HN00270958/SNU10-Ad-MBC_1.fastq.gz,/home/scpark/repseq/data/HN00270958/SNU10-Ad-MBC_2.fastq.gz,,SNU10,Homo_sapiens,adenoid,MBC,memory B cell,IG,FALSE,,,SNUH,,
+SNU10-Ad_PC,/home/scpark/repseq/data/HN00270958/SNU10-Ad-PC_1.fastq.gz,/home/scpark/repseq/data/HN00270958/SNU10-Ad-PC_2.fastq.gz,,SNU10,Homo_sapiens,adenoid,PC,plasma cell,IG,FALSE,,,SNUH,,
+SNU10-To_GC,/home/scpark/repseq/data/HN00270958/SNU10-To-GC_1.fastq.gz,/home/scpark/repseq/data/HN00270958/SNU10-To-GC_2.fastq.gz,,SNU10,Homo_sapiens,tonsil,GC,germinal center B cell,IG,FALSE,,,SNUH,,
+SNU10-To_MBC,/home/scpark/repseq/data/HN00270958/SNU10-To-MBC_1.fastq.gz,/home/scpark/repseq/data/HN00270958/SNU10-To-MBC_2.fastq.gz,,SNU10,Homo_sapiens,tonsil,MBC,memory B cell,IG,FALSE,,,SNUH,,
+SNU10-To_PC,/home/scpark/repseq/data/HN00270958/SNU10-To-PC_1.fastq.gz,/home/scpark/repseq/data/HN00270958/SNU10-To-PC_2.fastq.gz,,SNU10,Homo_sapiens,tonsil,PC,plasma cell,IG,FALSE,,,SNUH,,
+SNU10_mAb_HC,,,/home/scpark/repseq/data/adto_bulk_bcr/SNU10_mAb_HC_own.fasta,SNU10,Homo_sapiens,adenoid,PC,monoclonal antibody (reused from SNU08 panel),IG,FALSE,,,SNUH,,mAb
